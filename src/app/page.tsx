@@ -12,7 +12,7 @@ import { toast } from 'sonner'
 import {
   Plus, Mail, Clock, CheckCircle2, AlertCircle, History,
   Sun, Moon, Search, Zap, ShieldCheck, BarChart3, Send, ColorPicker,
-  Copy, RefreshCw, Sparkles, Server,
+  Copy, RefreshCw, Sparkles, Server, FileText, Loader2,
 } from '@/components/mailpulse/icons'
 import { useTheme } from 'next-themes'
 import { api } from '@/lib/api'
@@ -127,6 +127,14 @@ export default function Home() {
   const [wizardInitialName, setWizardInitialName] = useState('')
   const [wizardInitialColor, setWizardInitialColor] = useState('#3b82f6')
   const [wizardInitialCategory, setWizardInitialCategory] = useState('General')
+  // New campaigns are always blank; a saved setup is imported only when the
+  // user explicitly picks one in the start dialog.
+  const [wizardFreshStart, setWizardFreshStart] = useState(false)
+  const [wizardTemplateId, setWizardTemplateId] = useState<string | null>(null)
+  const [savedTemplates, setSavedTemplates] = useState<any[]>([])
+  const [pickedTemplateId, setPickedTemplateId] = useState<string | null>(null)
+  const [loadingTemplates, setLoadingTemplates] = useState(false)
+  const [startingCampaign, setStartingCampaign] = useState(false)
   const [sessions, setSessions] = useState<SessionSummary[]>([])
   const [loadingList, setLoadingList] = useState(true)
   const [mobileHistoryOpen, setMobileHistoryOpen] = useState(false)
@@ -138,6 +146,17 @@ export default function Home() {
   const [checkingDiagnostics, setCheckingDiagnostics] = useState(false)
 
   useEffect(() => { setMounted(true) }, [])
+
+  // Saved setups are offered at campaign creation, grouped by the category
+  // the user gave them. They live centrally in Neon and are never auto-applied.
+  useEffect(() => {
+    let alive = true
+    setLoadingTemplates(true)
+    api.listTemplates().then((d) => {
+      if (alive) setSavedTemplates(d.templates || [])
+    }).catch(() => {}).finally(() => { if (alive) setLoadingTemplates(false) })
+    return () => { alive = false }
+  }, [campaignModalOpen])
 
   // Check auth state
   useEffect(() => {
@@ -250,22 +269,38 @@ export default function Home() {
     setNewCampaignName('')
     setNewCampaignColor('#3b82f6')
     setNewCampaignCategory('General')
+    setPickedTemplateId(null)
+    setStartingCampaign(false)
     setCampaignModalOpen(true)
   }
-  const createCampaign = () => {
-    setWizardInitialName(newCampaignName)
-    setWizardInitialColor(newCampaignColor)
-    setWizardInitialCategory(newCampaignCategory)
-    setSelectedId(null)
-    setWizardKey((k) => k + 1)
-    setView('wizard')
-    setCampaignModalOpen(false)
+  const createCampaign = async () => {
+    if (startingCampaign) return
+    setStartingCampaign(true)
+    try {
+      // The draft belongs to the previous campaign. Removing it BEFORE the new
+      // wizard mounts is what makes "New campaign" reliably blank, and avoids
+      // a late DELETE wiping the fresh campaign's first autosave.
+      await api.clearDraft().catch(() => {})
+      setWizardInitialName(newCampaignName)
+      setWizardInitialColor(newCampaignColor)
+      setWizardInitialCategory(newCampaignCategory)
+      setWizardFreshStart(true)
+      setWizardTemplateId(pickedTemplateId)
+      setSelectedId(null)
+      setWizardKey((k) => k + 1)
+      setView('wizard')
+      setCampaignModalOpen(false)
+    } finally {
+      setStartingCampaign(false)
+    }
   }
   const openSession = (id: string) => {
+    setWizardFreshStart(false)
     setSelectedId(id)
     setView('session')
   }
   const onLaunched = (id: string) => {
+    setWizardFreshStart(false)
     setSelectedId(id)
     setView('session')
     loadSessions()
@@ -583,11 +618,20 @@ export default function Home() {
         <main className="flex-1 min-w-0 overflow-y-auto">
           <div className="p-4 sm:p-6 pb-8 lg:pb-12">
             {view === 'wizard' ? (
-              <Wizard key={wizardKey} onLaunched={onLaunched} onCancel={newCampaign} initialName={wizardInitialName} initialColor={wizardInitialColor} initialCategory={wizardInitialCategory} />
+              <Wizard
+                key={wizardKey}
+                onLaunched={onLaunched}
+                onCancel={newCampaign}
+                initialName={wizardInitialName}
+                initialColor={wizardInitialColor}
+                initialCategory={wizardInitialCategory}
+                freshStart={wizardFreshStart}
+                initialTemplateId={wizardTemplateId}
+              />
             ) : selectedId ? (
               <SessionView
                 sessionId={selectedId}
-                onBack={() => { setView('wizard'); setSelectedId(null) }}
+                onBack={() => { setWizardFreshStart(false); setView('wizard'); setSelectedId(null) }}
                 onDeleted={onDeleted}
                 onSessionUpdated={loadSessions}
                 onOpenSession={openSession}
@@ -616,7 +660,76 @@ export default function Home() {
             Name, categorize, and color-code your campaign before you start building it.
           </DialogDescription>
         </DialogHeader>
-        <div className="space-y-4 py-2">
+        <div className="space-y-3 py-2">
+          <div className="rounded-xl border bg-muted/20 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-semibold flex items-center gap-1.5">
+                <History className="h-3.5 w-3.5 text-brand" /> Start from a saved setup (optional)
+              </p>
+              {loadingTemplates && <Loader2 className="h-3.5 w-3.5 animate-spin text-brand" />}
+            </div>
+            <p className="text-[11px] text-muted-foreground mt-1">
+              A new campaign always starts blank. Pick one below only if you want its recipients, content,
+              sender and settings filled in for you.
+            </p>
+            <div className="mt-2 max-h-52 overflow-y-auto scroll-thin space-y-3">
+              <button
+                type="button"
+                onClick={() => setPickedTemplateId(null)}
+                className={`w-full flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-xs transition-colors ${!pickedTemplateId ? 'border-brand bg-blue-500/10 font-medium' : 'bg-card hover:bg-muted/50'}`}
+              >
+                <FileText className="h-4 w-4 text-brand shrink-0" />
+                <span className="min-w-0 flex-1">
+                  <span className="block truncate">Blank campaign</span>
+                  <span className="block text-[10px] text-muted-foreground">Nothing carried over — start fresh</span>
+                </span>
+                {!pickedTemplateId && <CheckCircle2 className="h-4 w-4 text-brand shrink-0" />}
+              </button>
+              {savedTemplates.length === 0 && !loadingTemplates && (
+                <p className="text-[11px] text-muted-foreground px-1">
+                  No saved setups yet. Save one from any campaign and it will appear here, grouped by category.
+                </p>
+              )}
+              {Object.entries(
+                savedTemplates.reduce<Record<string, any[]>>((groups, t) => {
+                  const key = t.category || 'General'
+                  ;(groups[key] = groups[key] || []).push(t)
+                  return groups
+                }, {}),
+              ).map(([category, items]) => (
+                <div key={category}>
+                  <p className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground mb-1">{category}</p>
+                  <div className="space-y-1.5">
+                    {items.map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          setPickedTemplateId(t.id)
+                          setNewCampaignName(t.name || '')
+                          setNewCampaignCategory(t.category || 'General')
+                        }}
+                        className={`w-full flex items-center gap-2 rounded-lg border px-2 py-1.5 text-left transition-colors ${pickedTemplateId === t.id ? 'border-brand bg-blue-500/10' : 'bg-card hover:bg-muted/50'}`}
+                      >
+                        {t.imageData ? (
+                          <img src={t.imageData} alt="" className="h-8 w-8 rounded object-cover border shrink-0" />
+                        ) : (
+                          <span className="h-8 w-8 rounded bg-muted flex items-center justify-center shrink-0"><FileText className="h-3.5 w-3.5 text-brand" /></span>
+                        )}
+                        <span className="min-w-0 flex-1">
+                          <span className="block text-xs font-medium truncate">{t.name}</span>
+                          <span className="block text-[10px] text-muted-foreground truncate">
+                            {t.subject || 'No subject'}{t.imageLabel ? ` · ${t.imageLabel}` : ''}
+                          </span>
+                        </span>
+                        {pickedTemplateId === t.id && <CheckCircle2 className="h-4 w-4 text-brand shrink-0" />}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
           <div>
             <Label htmlFor="new-campaign-name">Campaign name</Label>
             <Input
@@ -673,8 +786,9 @@ export default function Home() {
         </div>
         <DialogFooter>
           <Button variant="outline" onClick={() => setCampaignModalOpen(false)}>Cancel</Button>
-          <Button className="bg-brand text-white hover:bg-blue-700" onClick={createCampaign}>
-            Create & Continue
+          <Button className="bg-brand text-white hover:bg-blue-700" onClick={createCampaign} disabled={startingCampaign}>
+            {startingCampaign && <Loader2 className="h-4 w-4 animate-spin" />}
+            {startingCampaign ? 'Starting…' : 'Create & Continue'}
           </Button>
         </DialogFooter>
       </DialogContent>

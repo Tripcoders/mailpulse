@@ -31,6 +31,14 @@ import type { Recipient, StagedAttachment, Signature, EmailTemplate, ProviderTyp
 interface WizardProps {
   onLaunched: (sessionId: string) => void
   onCancel: () => void
+  initialName?: string
+  initialColor?: string
+  initialCategory?: string
+  // New campaigns start blank. Only a normal page load / refresh restores the
+  // auto-saved draft, so clicking "New campaign" can never resurrect old work.
+  freshStart?: boolean
+  // Optional saved setup to import into the blank campaign after hydration.
+  initialTemplateId?: string | null
 }
 
 const STEPS = [
@@ -98,7 +106,7 @@ function ProviderLogo({ provider, size = 22 }: { provider: { value: string; labe
   )
 }
 
-export function Wizard({ onLaunched, onCancel, initialName, initialColor, initialCategory }: WizardProps & { initialName?: string; initialColor?: string; initialCategory?: string }) {
+export function Wizard({ onLaunched, onCancel, initialName, initialColor, initialCategory, freshStart = false, initialTemplateId = null }: WizardProps) {
   const [step, setStep] = useState(0)
   const [sessionName, setSessionName] = useState(initialName || '')
   const [sessionColor, setSessionColor] = useState(initialColor || '#3b82f6')
@@ -159,17 +167,15 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
   const [selectedProfileId, setSelectedProfileId] = useState<string | null>(null)
   const [savingSender, setSavingSender] = useState(false)
   const [autoRestoredAt, setAutoRestoredAt] = useState<string | null>(null)
+  // Nothing is editable until saved profiles/settings/draft/templates have
+  // loaded. Otherwise a late draft response can wipe recipients an upload or
+  // paste just added — the classic "it didn't add" race.
+  const [hydrationReady, setHydrationReady] = useState(false)
   const [suggestions, setSuggestions] = useState<Suggestion[]>([])
   const [suggestionsOpen, setSuggestionsOpen] = useState(true)
   const bootstrappedRef = useRef(false)
   const draftTimer = useRef<any>(null)
   const suggestTimer = useRef<any>(null)
-
-  // Load signatures + templates on mount
-  useEffect(() => {
-    api.listSignatures().then((d) => setSignatures(d.signatures as Signature[])).catch(() => {})
-    api.listTemplates().then((d) => setTemplates(d.templates as EmailTemplate[])).catch(() => {})
-  }, [])
 
   // Restores EVERY field from a saved snapshot — the live draft or a named
   // template. Empty strings are assigned too, so a saved blank field clears
@@ -208,14 +214,18 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
     if (typeof c.step === 'number' && c.step >= 0 && c.step < STEPS.length) setStep(c.step)
   }
 
-  // ── Bootstrap: load saved profiles, remembered settings and the auto-saved draft ──
+  // ── Bootstrap: load profiles, settings, templates and (when continuing an
+  //    existing session) the auto-saved draft. The UI stays locked until this
+  //    finishes so a slow response can't overwrite what the user just typed. ──
   useEffect(() => {
     let alive = true
     ;(async () => {
-      const [profilesRes, settingsRes, draftRes] = await Promise.all([
+      const [profilesRes, settingsRes, draftRes, templatesRes, signaturesRes] = await Promise.all([
         api.listProfiles().catch(() => ({ profiles: [] })),
         api.getSettings().catch(() => ({ settings: {} as any })),
-        api.getDraft().catch(() => ({ draft: null })),
+        freshStart ? Promise.resolve({ draft: null }) : api.getDraft().catch(() => ({ draft: null })),
+        api.listTemplates().catch(() => ({ templates: [] })),
+        api.listSignatures().catch(() => ({ signatures: [] })),
       ])
       if (!alive) return
       const profileList = profilesRes.profiles || []
@@ -237,7 +247,7 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
           setSmtpPort(String(preferred.smtpPort))
           setSmtpSecure(!!preferred.smtpSecure)
         }
-        if (preferred.hasPassword) {
+        if (preferred.hasPassword && !freshStart) {
           setTestResult({
             ok: true,
             message: `Saved sender loaded — ${preferred.fromEmail || preferred.smtpUser}. The password is remembered; you can launch without re-typing it.`,
@@ -256,9 +266,13 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
         if (last.perEmailDelayMs) setPerEmailDelayMs(last.perEmailDelayMs)
       }
 
-      // Saved work is restored AUTOMATICALLY — no button to press after a
-      // login, logout, refresh or redeploy. Draft values win over sender
-      // defaults because they are the user's latest edits.
+      const loadedTemplates = (templatesRes.templates || []) as EmailTemplate[]
+      setTemplates(loadedTemplates)
+      setSignatures((signaturesRes.signatures || []) as Signature[])
+
+      // Saved work is restored AUTOMATICALLY on a normal load — no button to
+      // press after login, logout, refresh or redeploy. A fresh campaign skips
+      // this entirely; an explicitly chosen template wins over the old draft.
       if (draftRes.draft) {
         try {
           applySnapshot(JSON.parse(draftRes.draft.content))
@@ -267,10 +281,19 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
           // A corrupt draft must never block a fresh campaign.
         }
       }
+      if (initialTemplateId) {
+        const chosen = loadedTemplates.find((t) => t.id === initialTemplateId)
+        if (chosen) {
+          applyTemplate(chosen, true)
+          setAutoRestoredAt(null)
+        }
+      }
       bootstrappedRef.current = true
+      setHydrationReady(true)
     })()
     return () => { alive = false }
-  }, [])
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [freshStart, initialTemplateId])
 
   // ── Full snapshot of every field. The app password is encrypted by the
   //    server before the snapshot is written to Neon (see form-snapshot.ts).
@@ -283,12 +306,12 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
     batchSize, batchDelayMs, perEmailDelayMs,
     savedAt: new Date().toISOString(),
   })
-  const kafkaDeps = [step, sessionName, sessionColor, sessionCategory, recipients, csvMeta, recipientMode, recipientSource, pasteText, subject, bodyHtml, signatureText, signatureImage, attachments, fromName, fromEmail, providerType, smtpHost, smtpPort, smtpSecure, smtpUser, smtpPass, rememberPass, selectedProfileId, batchSize, batchDelayMs, perEmailDelayMs]
+  const kafkaDeps = [hydrationReady, step, sessionName, sessionColor, sessionCategory, recipients, csvMeta, recipientMode, recipientSource, pasteText, subject, bodyHtml, signatureText, signatureImage, attachments, fromName, fromEmail, providerType, smtpHost, smtpPort, smtpSecure, smtpUser, smtpPass, rememberPass, selectedProfileId, batchSize, batchDelayMs, perEmailDelayMs]
 
   // ── Autosave: debounced 1.2s after any change, so a crash/power-cut never
   //    loses work. Runs after initial bootstrap: user edits win over the draft.
   useEffect(() => {
-    if (!bootstrappedRef.current) return
+    if (!hydrationReady || !bootstrappedRef.current) return
     window.clearTimeout(draftTimer.current)
     draftTimer.current = window.setTimeout(() => {
       api.saveDraft(snapshot()).catch(() => {})
@@ -633,7 +656,7 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
       toast.error(e.message || 'Delete failed')
     }
   }
-  const applyTemplate = (t: EmailTemplate) => {
+  const applyTemplate = (t: EmailTemplate, silent = false) => {
     // A full snapshot restores the complete form — recipients, sender,
     // throttles, category, step and the encrypted app password. Older
     // templates without a snapshot still restore subject/body/signature.
@@ -645,7 +668,7 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
         saved.attachments = []
         applySnapshot(saved)
         setPickerValue(t.id)
-        toast.success(`Loaded "${t.name}" — every field restored`)
+        if (!silent) toast.success(`Loaded "${t.name}" — every field restored`)
         return
       } catch {
         // Fall through to the legacy content-only restore.
@@ -656,7 +679,7 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
     setSignatureText(t.signatureText || '')
     setSignatureImage(t.signatureImage || '')
     setPickerValue(t.id)
-    toast.success(`Loaded "${t.name}"`)
+    if (!silent) toast.success(`Loaded "${t.name}"`)
   }
 
   const onTplImage = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -866,6 +889,21 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
   })()
 
   const activeProvider = PROVIDERS.find((p) => p.value === providerType)!
+
+  // Blocking gate: no edits (paste, upload, template pick) are possible until
+  // all saved state has arrived, so nothing can be silently overwritten.
+  if (!hydrationReady) {
+    return (
+      <div className="max-w-5xl mx-auto">
+        <Card>
+          <CardContent className="p-12 flex flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
+            <Loader2 className="h-5 w-5 animate-spin text-brand" />
+            Loading your saved setup…
+          </CardContent>
+        </Card>
+      </div>
+    )
+  }
 
   return (
     <div className="max-w-5xl mx-auto">
@@ -1794,16 +1832,23 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
             </div>
             <div>
               <Label htmlFor="tpl-category">Category</Label>
-              <select
+              <Input
                 id="tpl-category"
+                list="tpl-category-suggestions"
                 value={tplCategory}
                 onChange={(e) => setTplCategory(e.target.value)}
-                className="mt-1 w-full h-9 rounded-md border border-input bg-background px-3 text-sm"
-              >
-                {['General', 'Newsletter', 'Promotion', 'Announcement', 'Follow-up', 'Event', 'Other'].map((c) => (
-                  <option key={c} value={c}>{c}</option>
-                ))}
-              </select>
+                placeholder="Type a name for this group, e.g. Newsletter"
+                className="mt-1"
+              />
+              <datalist id="tpl-category-suggestions">
+                {Array.from(new Set([
+                  'General', 'Newsletter', 'Promotion', 'Announcement', 'Follow-up', 'Event',
+                  ...templates.map((t) => t.category).filter(Boolean) as string[],
+                ])).map((c) => <option key={c} value={c} />)}
+              </datalist>
+              <p className="text-[11px] text-muted-foreground mt-1">
+                Use any name you like — saved setups with the same category appear together in every campaign.
+              </p>
             </div>
             <div className="rounded-lg border p-3">
               <Label className="text-xs">Identifying image (optional)</Label>

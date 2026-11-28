@@ -75,7 +75,8 @@ export const POST = withWorkspace(async (req: NextRequest) => {
     data.subject = data.subject ?? ''
     data.body = data.body ?? ''
 
-    const existing = await db.emailTemplate.findFirst({ where: { name } })
+    // Same name in a different category is a different saved setup.
+    const existing = await db.emailTemplate.findFirst({ where: { name, category: data.category } })
     const template = existing
       ? await db.emailTemplate.update({ where: { id: existing.id }, data })
       : await db.emailTemplate.create({ data })
