@@ -54,6 +54,10 @@ const STEPS = [
 const LOGO = (slug: string) => `https://cdn.simpleicons.org/${slug}`
 const FAVICON = (domain: string) => `https://www.google.com/s2/favicons?domain=${domain}&sz=64`
 
+const MAX_HTML_IMPORT_BYTES = 2 * 1024 * 1024
+const HTML_IMPORT_FEEDBACK_MS = 450
+const isHtmlImportFile = (file: File) => /\.html?$/i.test(file.name) || file.type.toLowerCase() === 'text/html'
+
 const PROVIDERS: { value: ProviderType; label: string; hint: string; logo: string | null; fallbackLogo: string | null; helpUrl: string | null; helpLabel: string }[] = [
   { value: 'gmail', label: 'Gmail', hint: 'smtp.gmail.com · 465 SSL', logo: LOGO('gmail'), fallbackLogo: FAVICON('mail.google.com'), helpUrl: 'https://myaccount.google.com/apppasswords', helpLabel: 'How to get a Gmail app password →' },
   { value: 'yahoo', label: 'Yahoo Mail', hint: 'smtp.mail.yahoo.com · 465 SSL', logo: LOGO('yahoo'), fallbackLogo: FAVICON('mail.yahoo.com'), helpUrl: 'https://help.yahoo.com/kb/generate-manage-third-party-passwords-sln15241.html', helpLabel: 'How to get a Yahoo app password →' },
@@ -123,6 +127,10 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
   // Step 2: Compose
   const [subject, setSubject] = useState('')
   const [bodyHtml, setBodyHtml] = useState('')
+  const [htmlDragOver, setHtmlDragOver] = useState(false)
+  const [importingHtml, setImportingHtml] = useState(false)
+  const htmlDropDepth = useRef(0)
+  const htmlInputRef = useRef<HTMLInputElement>(null)
   const [signatureText, setSignatureText] = useState('')
   const [signatureImage, setSignatureImage] = useState<string>('')
   const [signatures, setSignatures] = useState<Signature[]>([])
@@ -572,6 +580,74 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
       toast.success('Signature image added')
     }
     reader.readAsDataURL(file)
+  }
+
+  // ── HTML import: drop a file onto the Compose body field (or browse) ──
+  const importHtmlFile = async (file?: File) => {
+    if (!file) return
+    if (!isHtmlImportFile(file)) {
+      toast.error('Only .html or .htm files can be imported into the email body')
+      return
+    }
+    if (file.size > MAX_HTML_IMPORT_BYTES) {
+      toast.error('HTML file is too large — keep it under 2 MB')
+      return
+    }
+
+    setHtmlDragOver(false)
+    htmlDropDepth.current = 0
+    setImportingHtml(true)
+    try {
+      const startedAt = performance.now()
+      const html = (await file.text()).replace(/^\uFEFF/, '')
+      if (!html.trim()) throw new Error('The HTML file is empty')
+      // Keep the processing cover visible long enough to confirm the drop.
+      const remaining = HTML_IMPORT_FEEDBACK_MS - (performance.now() - startedAt)
+      if (remaining > 0) await new Promise<void>((resolve) => window.setTimeout(resolve, remaining))
+      setBodyHtml(html)
+      toast.success(`Imported HTML from ${file.name}`)
+    } catch (e: any) {
+      toast.error(`Could not read HTML file: ${e.message || 'Unknown error'}`)
+    } finally {
+      setImportingHtml(false)
+    }
+  }
+
+  const dragHasFiles = (e: React.DragEvent) => Array.from(e.dataTransfer.types || []).includes('Files')
+  const onHtmlDragEnter = (e: React.DragEvent) => {
+    if (!dragHasFiles(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    htmlDropDepth.current += 1
+    if (!importingHtml) setHtmlDragOver(true)
+  }
+  const onHtmlDragOver = (e: React.DragEvent) => {
+    if (!dragHasFiles(e)) return
+    e.preventDefault()
+    e.stopPropagation()
+    e.dataTransfer.dropEffect = importingHtml ? 'none' : 'copy'
+    if (!importingHtml) setHtmlDragOver(true)
+  }
+  const onHtmlDragLeave = (e: React.DragEvent) => {
+    if (htmlDropDepth.current === 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    htmlDropDepth.current = Math.max(0, htmlDropDepth.current - 1)
+    if (htmlDropDepth.current === 0) setHtmlDragOver(false)
+  }
+  const onHtmlDrop = (e: React.DragEvent) => {
+    if (!dragHasFiles(e) && e.dataTransfer.files.length === 0) return
+    e.preventDefault()
+    e.stopPropagation()
+    htmlDropDepth.current = 0
+    setHtmlDragOver(false)
+    if (importingHtml) return
+    const dropped = Array.from(e.dataTransfer.files || [])
+    if (dropped.length === 0) {
+      toast.error('Drop an .html file onto the email body field')
+      return
+    }
+    void importHtmlFile(dropped.find(isHtmlImportFile) || dropped[0])
   }
 
   // ── Attachments ──
@@ -1211,13 +1287,70 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
                       <Button variant="ghost" size="sm" className="h-7 text-xs" title="Link selection" onClick={() => wrapSelection('<a href="https://">', '</a>')}><Link2 className="h-3.5 w-3.5" /></Button>
                     </div>
                   </div>
-                  <Textarea
-                    id="body-html"
-                    value={bodyHtml}
-                    onChange={(e) => setBodyHtml(e.target.value)}
-                    placeholder="<p>Hello {{name}},</p><p>Here is your personalized message…</p>"
-                    className="mt-1 font-mono text-xs min-h-[260px]"
-                  />
+                  <div
+                    className="relative mt-1"
+                    onDragEnter={onHtmlDragEnter}
+                    onDragOver={onHtmlDragOver}
+                    onDragLeave={onHtmlDragLeave}
+                    onDrop={onHtmlDrop}
+                    aria-busy={importingHtml}
+                  >
+                    <input
+                      ref={htmlInputRef}
+                      type="file"
+                      accept=".html,.htm,text/html"
+                      className="hidden"
+                      onChange={(e) => {
+                        const file = e.target.files?.[0]
+                        e.currentTarget.value = ''
+                        void importHtmlFile(file)
+                      }}
+                    />
+                    <Textarea
+                      id="body-html"
+                      value={bodyHtml}
+                      onChange={(e) => setBodyHtml(e.target.value)}
+                      placeholder="<p>Hello {{name}},</p><p>Here is your personalized message…</p>"
+                      readOnly={importingHtml}
+                      className={`font-mono text-xs min-h-[260px] transition-colors ${htmlDragOver ? 'border-brand ring-2 ring-brand/20' : ''}`}
+                    />
+                    {(htmlDragOver || importingHtml) && (
+                      <div
+                        className={`pointer-events-none absolute inset-0 z-10 flex flex-col items-center justify-center gap-2 rounded-md border-2 border-dashed text-center backdrop-blur-sm transition-colors ${
+                          importingHtml
+                            ? 'border-brand bg-blue-50/95 dark:bg-blue-950/90'
+                            : 'border-brand bg-background/90 dark:bg-blue-950/80'
+                        }`}
+                      >
+                        {importingHtml ? (
+                          <Loader2 className="h-7 w-7 text-brand animate-spin" />
+                        ) : (
+                          <FileText className="h-7 w-7 text-brand" />
+                        )}
+                        <p className="text-sm font-semibold text-blue-900 dark:text-blue-50">
+                          {importingHtml ? 'Processing HTML file…' : 'Drop your HTML file here'}
+                        </p>
+                        <p className="text-xs text-blue-800/70 dark:text-blue-200/70">
+                          {importingHtml ? 'Reading the file and updating your email body' : 'Release to replace the current body HTML'}
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                  <div className="mt-2 flex items-center justify-between gap-2 flex-wrap rounded-md border border-dashed border-blue-200 bg-blue-50/40 px-2.5 py-2 dark:border-blue-900 dark:bg-blue-950/20">
+                    <span className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                      <UploadCloud className="h-3.5 w-3.5 text-brand shrink-0" />
+                      Drop an <b className="text-foreground">.html</b> file onto the editor to fill the body, or browse for one.
+                    </span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-7 text-xs"
+                      disabled={importingHtml}
+                      onClick={() => htmlInputRef.current?.click()}
+                    >
+                      Browse HTML
+                    </Button>
+                  </div>
                   <div className="flex flex-wrap items-center gap-1.5 mt-2">
                     <span className="text-xs text-muted-foreground">Insert:</span>
                     {['{{name}}', '{{first_name}}', '{{email}}'].map((v) => (
@@ -1742,7 +1875,10 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
                 <ReviewItem icon={PenLine} label="Signature" value={signatureText ? 'Text' : signatureImage ? 'Image' : 'None'} />
               </div>
               <div className="border rounded-lg overflow-hidden">
-                <div className="bg-muted/60 px-3 py-2 text-xs font-medium">Email preview</div>
+                <div className="bg-muted/60 px-3 py-2 text-xs font-medium flex items-center justify-between gap-3">
+                  <span>Email preview</span>
+                  <span className="font-normal text-muted-foreground truncate">Subject: {subject || '(no subject)'}</span>
+                </div>
                 <div className="p-3 text-sm max-h-52 overflow-y-auto scroll-thin bg-card" dangerouslySetInnerHTML={{ __html: samplePreview.body }} />
               </div>
               {attachments.length > 0 && (
