@@ -24,7 +24,7 @@ const geistMono = Geist_Mono({
   subsets: ["latin"],
 });
 
-// Mail Pulse wordmark only — Poppins, zero letter spacing, icon blue.
+// MailPulse wordmark only — Poppins, zero letter spacing, icon blue.
 const poppins = Poppins({
   variable: "--font-poppins",
   subsets: ["latin"],

@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { BrandLogo } from '@/components/mailpulse/brand-logo'
 
 const auth = createAuthClient()
 
@@ -37,9 +38,8 @@ export default function ForgotPasswordPage() {
   return (
     <main className="flex min-h-screen items-center justify-center bg-muted/30 px-4 py-10">
       <div className="w-full max-w-md">
-        <div className="mb-6 flex items-center justify-center gap-3">
-          <img src="/logo.svg" alt="" className="h-10 w-auto" />
-          <span className="mailpulse-logo text-xl font-bold">Mail Pulse</span>
+        <div className="mb-6 flex items-center justify-center">
+          <BrandLogo size="md" />
         </div>
         <Card>
           <CardHeader>

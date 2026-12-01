@@ -20,6 +20,7 @@ import { Wizard } from '@/components/mailpulse/wizard'
 import { SessionView } from '@/components/mailpulse/session-view'
 import { SignOutButton } from '@/components/mailpulse/sign-out-button'
 import { WorkspaceSwitcher } from '@/components/mailpulse/workspace-switcher'
+import { BrandLogo } from '@/components/mailpulse/brand-logo'
 import { createAuthClient } from '@neondatabase/auth/next'
 
 const auth = createAuthClient()
@@ -378,9 +379,8 @@ export default function Home() {
         {/* Header */}
       <header className="sticky top-0 z-40 border-b bg-background/90 backdrop-blur">
         <div className="flex items-center justify-between px-4 h-14">
-          <div className="flex items-center gap-2.5">
-              <img src="/logo.svg" alt="Mail Pulse" className="h-8 w-auto" />
-              <h1 className="mailpulse-logo text-base font-semibold">Mail Pulse</h1>
+          <div className="flex min-w-0 items-center gap-2.5">
+              <BrandLogo as="h1" size="sm" className="shrink-0" />
               <WorkspaceSwitcher />
           </div>
           <div className="flex items-center gap-1.5 sm:gap-2">

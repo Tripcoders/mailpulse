@@ -5,6 +5,7 @@ import { useRouter } from 'next/navigation'
 import { createAuthClient } from '@neondatabase/auth/next'
 import { Loader2 } from 'lucide-react'
 import { toast } from 'sonner'
+import { BrandLogo } from '@/components/mailpulse/brand-logo'
 
 const auth = createAuthClient()
 
@@ -47,9 +48,8 @@ export default function AuthCallbackPage() {
   return (
     <main className="flex min-h-screen items-center justify-center bg-muted/30 px-4">
       <div className="w-full max-w-md text-center">
-        <div className="mb-6 flex items-center justify-center gap-3">
-          <img src="/logo.svg" alt="" className="h-10 w-auto" />
-          <span className="mailpulse-logo text-xl font-bold">Mail Pulse</span>
+        <div className="mb-6 flex items-center justify-center">
+          <BrandLogo size="md" />
         </div>
         <div className="flex flex-col items-center gap-4">
           {status === 'loading' && (
