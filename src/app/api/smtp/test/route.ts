@@ -3,6 +3,7 @@ import nodemailer from 'nodemailer'
 import { db } from '@/lib/db'
 import { decryptSecret } from '@/lib/crypto'
 import { normalizeSmtpPassword, resolveSmtpSettings, smtpVerificationError } from '@/lib/smtp'
+import { ensureSmtpProfileSchema } from '@/lib/smtp-profile-schema'
 import type { ProviderType } from '@/lib/types'
 import { withWorkspace } from '@/lib/workspace-context'
 
@@ -14,6 +15,7 @@ const PROVIDER_TYPES: ProviderType[] = ['gmail', 'yahoo', 'outlook', 'icloud', '
 // POST /api/smtp/test verifies the SMTP credentials without sending an email.
 // Saved credentials are decrypted only for this request and are never returned.
 export const POST = withWorkspace(async (req: NextRequest) => {
+  await ensureSmtpProfileSchema()
   let body: Record<string, unknown>
   try {
     body = await req.json()
@@ -76,6 +78,15 @@ export const POST = withWorkspace(async (req: NextRequest) => {
 
   try {
     await transporter.verify()
+    // A successful check is what makes a saved sender "authenticated". Raw
+    // credential checks stay unattached until the client saves them; the
+    // /api/smtp/profiles PATCH call then records this same server-side result.
+    if (profile) {
+      await db.smtpProfile.update({
+        where: { id: profile.id },
+        data: { verifiedAt: new Date(), lastUsedAt: new Date() },
+      }).catch(() => {})
+    }
     return NextResponse.json({ ok: true, message: 'SMTP connection verified successfully.' })
   } catch (error) {
     return NextResponse.json({ ok: false, error: smtpVerificationError(error, settings.host, settings.port) })

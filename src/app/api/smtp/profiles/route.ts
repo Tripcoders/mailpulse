@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { encryptSecret } from '@/lib/crypto'
+import { ensureSmtpProfileSchema } from '@/lib/smtp-profile-schema'
 import { withWorkspace } from '@/lib/workspace-context'
 import { currentWorkspaceId } from '@/lib/workspace-store'
 
@@ -9,15 +10,15 @@ export const runtime = 'nodejs'
 // GET /api/smtp/profiles — saved senders. Passwords are NEVER returned.
 export const GET = withWorkspace(async (_req: NextRequest) => {
   try {
+    await ensureSmtpProfileSchema()
     const profiles = await db.smtpProfile.findMany({
       orderBy: [{ isDefault: 'desc' }, { lastUsedAt: 'desc' }],
     })
-    return NextResponse.json({
-      profiles: profiles.map(({ smtpPassEnc, ...p }) => ({
-        ...p,
-        hasPassword: smtpPassEnc.length > 0,
-      })),
-    })
+    const safe = profiles.map(publicProfile)
+    // Verified senders come first so the campaign chooser never has to make
+    // the user hunt through credentials that are not ready to send.
+    safe.sort((a, b) => Number(b.isAuthenticated) - Number(a.isAuthenticated))
+    return NextResponse.json({ profiles: safe })
   } catch (e: any) {
     console.error('profiles get error', e)
     return NextResponse.json({ profiles: [] })
@@ -28,8 +29,10 @@ export const GET = withWorkspace(async (_req: NextRequest) => {
 // Body: { id?, name?, providerType, fromName, fromEmail, smtpHost?,
 //         smtpPort?, smtpSecure?, smtpUser, smtpPass?, setDefault? }
 // Passing smtpPass stores it encrypted; omitting it keeps the existing password.
+// Changing any credential clears the verified flag until /api/smtp/test succeeds.
 export const POST = withWorkspace(async (req: NextRequest) => {
   try {
+    await ensureSmtpProfileSchema()
     const body = await req.json()
     const { id, name, providerType, fromName, fromEmail, smtpHost, smtpPort, smtpSecure, smtpUser, smtpPass, setDefault } = body
     if (!smtpUser || !providerType) {
@@ -40,6 +43,7 @@ export const POST = withWorkspace(async (req: NextRequest) => {
       ? await db.smtpProfile.findUnique({ where: { id: String(id) } })
       : null
     const existingByUser = await db.smtpProfile.findFirst({ where: { smtpUser: String(smtpUser) } })
+    const target = existingById || existingByUser
 
     // Changing the login of one sender must not collide with another sender.
     if (existingById && existingByUser && existingByUser.id !== existingById.id) {
@@ -49,19 +53,30 @@ export const POST = withWorkspace(async (req: NextRequest) => {
       )
     }
 
-    const data: any = {
-      name: String(name || '').trim() || existingById?.name || `${fromName || 'Saved sender'} — ${fromEmail || smtpUser}`,
-      providerType,
-      fromName: fromName || smtpUser.split('@')[0],
-      fromEmail: fromEmail || smtpUser,
-      smtpHost: smtpHost || null,
+    const normalized = {
+      providerType: String(providerType),
+      smtpUser: String(smtpUser),
+      smtpHost: smtpHost ? String(smtpHost) : null,
       smtpPort: smtpPort ? Number(smtpPort) : null,
       smtpSecure: !!smtpSecure,
-      smtpUser,
+    }
+    const credentialsChanged = !target || Boolean(smtpPass) || authFingerprint(target) !== authFingerprint(normalized)
+
+    const data: any = {
+      name: String(name || '').trim() || target?.name || `${fromName || 'Saved sender'} — ${fromEmail || smtpUser}`,
+      providerType: normalized.providerType,
+      fromName: fromName || smtpUser.split('@')[0],
+      fromEmail: fromEmail || smtpUser,
+      smtpHost: normalized.smtpHost,
+      smtpPort: normalized.smtpPort,
+      smtpSecure: normalized.smtpSecure,
+      smtpUser: normalized.smtpUser,
       lastUsedAt: new Date(),
     }
     if (smtpPass) data.smtpPassEnc = encryptSecret(String(smtpPass))
+    if (credentialsChanged) data.verifiedAt = null
 
+    const isFirstProfile = (await db.smtpProfile.count()) === 0
     let profile
     if (existingById) {
       if (!smtpPass) data.smtpPassEnc = existingById.smtpPassEnc
@@ -72,33 +87,38 @@ export const POST = withWorkspace(async (req: NextRequest) => {
         where: {
           workspaceId_smtpUser: {
             workspaceId: currentWorkspaceId(),
-            smtpUser: String(smtpUser),
+            smtpUser: normalized.smtpUser,
           },
         },
         update: data,
-        create: { ...data, smtpPassEnc: data.smtpPassEnc || '' },
+        create: {
+          ...data,
+          smtpPassEnc: data.smtpPassEnc || '',
+          verifiedAt: credentialsChanged ? null : (existingByUser as any)?.verifiedAt || null,
+        },
       })
     }
 
-    // Every explicit save makes this the default sender, unless the caller
-    // asks otherwise (used when updating a secondary sender).
-    if (setDefault !== false) {
+    // Only a new first sender or an explicit request promotes a sender to the
+    // default. Saving a second sender no longer silently replaces the default.
+    if (setDefault === true || isFirstProfile || target?.isDefault) {
       await db.smtpProfile.updateMany({ data: { isDefault: false } })
       profile = await db.smtpProfile.update({ where: { id: profile.id }, data: { isDefault: true } })
     }
 
-    const { smtpPassEnc, ...safe } = profile
-    return NextResponse.json({ profile: { ...safe, hasPassword: smtpPassEnc.length > 0 } })
+    return NextResponse.json({ profile: publicProfile(profile) })
   } catch (e: any) {
     console.error('profiles post error', e)
     return NextResponse.json({ error: e?.message || 'Failed to save profile' }, { status: 500 })
   }
 }, { writeRole: 'admin' })
 
-// PATCH /api/smtp/profiles — rename, make default, or revoke the stored password.
-// Body: { id, name?, isDefault?, clearPassword? }
+// PATCH /api/smtp/profiles — rename, make default, revoke the password, or
+// persist the result of a successful SMTP verification.
+// Body: { id, name?, isDefault?, clearPassword?, verified? }
 export const PATCH = withWorkspace(async (req: NextRequest) => {
   try {
+    await ensureSmtpProfileSchema()
     const body = await req.json()
     const id = String(body.id || '')
     if (!id) return NextResponse.json({ error: 'id required' }, { status: 400 })
@@ -108,7 +128,19 @@ export const PATCH = withWorkspace(async (req: NextRequest) => {
 
     const data: any = {}
     if (typeof body.name === 'string' && body.name.trim()) data.name = body.name.trim()
-    if (body.clearPassword) data.smtpPassEnc = ''
+    if (body.clearPassword) {
+      data.smtpPassEnc = ''
+      data.verifiedAt = null
+    }
+    if (body.verified === true) {
+      if (body.clearPassword || !existing.smtpPassEnc) {
+        return NextResponse.json({ error: 'Verify the sender with a password before marking it authenticated.' }, { status: 400 })
+      }
+      data.verifiedAt = new Date()
+      data.lastUsedAt = new Date()
+    } else if (body.verified === false) {
+      data.verifiedAt = null
+    }
 
     let profile = Object.keys(data).length
       ? await db.smtpProfile.update({ where: { id }, data })
@@ -119,8 +151,7 @@ export const PATCH = withWorkspace(async (req: NextRequest) => {
       profile = await db.smtpProfile.update({ where: { id }, data: { isDefault: true } })
     }
 
-    const { smtpPassEnc, ...safe } = profile
-    return NextResponse.json({ profile: { ...safe, hasPassword: smtpPassEnc.length > 0 } })
+    return NextResponse.json({ profile: publicProfile(profile) })
   } catch (e: any) {
     console.error('profiles patch error', e)
     return NextResponse.json({ error: e?.message || 'Failed to update sender' }, { status: 500 })
@@ -130,6 +161,7 @@ export const PATCH = withWorkspace(async (req: NextRequest) => {
 // DELETE /api/smtp/profiles?id=
 export const DELETE = withWorkspace(async (req: NextRequest) => {
   try {
+    await ensureSmtpProfileSchema()
     const id = req.nextUrl.searchParams.get('id')
     if (!id) return NextResponse.json({ error: 'id required' }, { status: 400 })
 
@@ -138,9 +170,11 @@ export const DELETE = withWorkspace(async (req: NextRequest) => {
 
     await db.smtpProfile.delete({ where: { id } })
 
-    // Never leave the list without a default when another sender still exists.
+    // Never leave the list without a default, and prefer another verified
+    // sender so a fresh campaign still starts with one click.
     if (existing.isDefault) {
-      const next = await db.smtpProfile.findFirst({ orderBy: { lastUsedAt: 'desc' } })
+      const candidates = await db.smtpProfile.findMany({ orderBy: { lastUsedAt: 'desc' } })
+      const next = candidates.find((p) => p.smtpPassEnc && p.verifiedAt) || candidates[0]
       if (next) await db.smtpProfile.update({ where: { id: next.id }, data: { isDefault: true } })
     }
 
@@ -149,3 +183,25 @@ export const DELETE = withWorkspace(async (req: NextRequest) => {
     return NextResponse.json({ error: e?.message || 'Delete failed' }, { status: 500 })
   }
 }, { writeRole: 'admin' })
+
+function publicProfile(profile: any) {
+  if (!profile) return profile
+  const { smtpPassEnc, verifiedAt, ...rest } = profile
+  const hasPassword = String(smtpPassEnc || '').length > 0
+  return {
+    ...rest,
+    verifiedAt: verifiedAt ? (verifiedAt instanceof Date ? verifiedAt.toISOString() : verifiedAt) : null,
+    hasPassword,
+    isAuthenticated: hasPassword && Boolean(verifiedAt),
+  }
+}
+
+function authFingerprint(profile: any) {
+  return [
+    String(profile.providerType || ''),
+    String(profile.smtpUser || ''),
+    String(profile.smtpHost || ''),
+    profile.smtpPort == null ? '' : String(profile.smtpPort),
+    profile.smtpSecure ? '1' : '0',
+  ].join('|')
+}

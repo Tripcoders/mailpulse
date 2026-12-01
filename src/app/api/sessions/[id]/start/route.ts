@@ -7,6 +7,7 @@ import type { ProviderType } from '@/lib/types'
 import { withWorkspace } from '@/lib/workspace-context'
 import { isVercelCampaignQueueEnabled } from '@/lib/campaign-queue'
 import { CampaignStartError, startQueuedCampaign } from '@/lib/campaign-queue-service'
+import { ensureSmtpProfileSchema } from '@/lib/smtp-profile-schema'
 
 export const runtime = 'nodejs'
 export const maxDuration = 60
@@ -17,6 +18,7 @@ export const maxDuration = 60
 export const POST = withWorkspace(async (req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
   const { id } = await params
   const body = await req.json().catch(() => null)
+  await ensureSmtpProfileSchema()
 
   if (isVercelCampaignQueueEnabled()) {
     try {

@@ -151,9 +151,10 @@ model SmtpProfile {
   smtpSecure   Boolean  @default(false)
   smtpUser     String   @unique
   smtpPassEnc  String // encrypted app password
-  isDefault    Boolean  @default(false)
-  lastUsedAt   DateTime @default(now())
-  createdAt    DateTime @default(now())
+  isDefault    Boolean   @default(false)
+  lastUsedAt   DateTime  @default(now())
+  createdAt    DateTime  @default(now())
+  verifiedAt   DateTime?
 
   @@index([lastUsedAt])
 }

@@ -21,7 +21,7 @@ import {
   Mail, PenLine, ImageIcon, CheckCircle2, AlertTriangle, Loader2,
   Save, FileText, ShieldCheck, Zap, Settings2, User, Link2, Bold, Italic,
   Eye, Sparkles, RotateCcw, Trash2, CircleAlert, Info,
-  History, DuoTile, ColorPicker, Users,
+  History, DuoTile, ColorPicker, Users, UserPlus,
 } from './icons'
 import { RecipientPicker } from './recipient-picker'
 import { api, reportClientIssue } from '@/lib/api'
@@ -184,6 +184,17 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
   const bootstrappedRef = useRef(false)
   const draftTimer = useRef<any>(null)
   const suggestTimer = useRef<any>(null)
+  const smtpUserRef = useRef<HTMLInputElement>(null)
+  const [renamingProfileId, setRenamingProfileId] = useState<string | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const [renaming, setRenaming] = useState(false)
+  const [authenticatingProfileId, setAuthenticatingProfileId] = useState<string | null>(null)
+
+  // "Authenticated" means the saved password passed a real SMTP check on the
+  // server. Only these senders appear in the campaign chooser.
+  const selectedProfile = profiles.find((p) => p.id === selectedProfileId) || null
+  const authenticatedProfiles = profiles.filter((p) => p.isAuthenticated || (p.hasPassword && p.verifiedAt))
+  const canSendWithoutTyping = !!selectedProfile?.hasPassword && !!selectedProfile?.isAuthenticated
 
   // Restores EVERY field from a saved snapshot — the live draft or a named
   // template. Empty strings are assigned too, so a saved blank field clears
@@ -239,10 +250,11 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
       const profileList = profilesRes.profiles || []
       setProfiles(profileList)
 
-      // Auto-load the default sender (or the most recently used one). This is
-      // the whole point of saved senders: a new campaign starts already
-      // configured, with the password still encrypted in the database.
-      const preferred = profileList.find((p: any) => p.isDefault) || profileList[0]
+      // Prefer an authenticated default, then any authenticated sender. An
+      // unverified profile can still be loaded for editing, but it is never
+      // treated as ready to send until its SMTP check succeeds.
+      const ready = profileList.filter((p: any) => p.hasPassword && p.verifiedAt)
+      const preferred = ready.find((p: any) => p.isDefault) || ready[0] || profileList.find((p: any) => p.isDefault) || profileList[0]
       if (preferred) {
         if (preferred.providerType) setProviderType(preferred.providerType)
         setFromName(preferred.fromName || '')
@@ -255,10 +267,15 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
           setSmtpPort(String(preferred.smtpPort))
           setSmtpSecure(!!preferred.smtpSecure)
         }
-        if (preferred.hasPassword && !freshStart) {
+        if (preferred.hasPassword && preferred.verifiedAt && !freshStart) {
           setTestResult({
             ok: true,
-            message: `Saved sender loaded — ${preferred.fromEmail || preferred.smtpUser}. The password is remembered; you can launch without re-typing it.`,
+            message: `Authenticated sender loaded — ${preferred.fromEmail || preferred.smtpUser}. The password is remembered; you can launch without re-typing it.`,
+          })
+        } else if (preferred.hasPassword) {
+          setTestResult({
+            ok: false,
+            message: `${preferred.fromEmail || preferred.smtpUser} has a saved password but has not been verified yet. Click Test connection before using it.`,
           })
         }
       }
@@ -377,38 +394,43 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
     setRememberPass(true)
     if (profile.smtpHost) setSmtpHost(profile.smtpHost)
     if (profile.smtpPort) { setSmtpPort(String(profile.smtpPort)); setSmtpSecure(profile.smtpSecure) }
-    setTestResult(profile.hasPassword ? { ok: true, message: 'Saved sender ready — the remembered password will be used, no re-typing needed' } : null)
+    const ready = profile.hasPassword && profile.verifiedAt
+    setTestResult(ready
+      ? { ok: true, message: 'Authenticated sender ready — the remembered password will be used, no re-typing needed' }
+      : profile.hasPassword
+        ? { ok: false, message: 'This sender has a saved password but is not verified yet. Click Test connection before using it.' }
+        : null)
     toast.success(`Using ${profile.fromEmail || profile.smtpUser}`)
   }
 
   const refreshProfiles = async () => {
     const d = await api.listProfiles().catch(() => ({ profiles: [] }))
-    setProfiles(d.profiles || [])
+    const list = d.profiles || []
+    setProfiles(list)
+    return list
+  }
+
+  const putProfile = (profile: any) => {
+    if (!profile) return
+    setProfiles((prev) => prev.map((p) => (p.id === profile.id ? { ...p, ...profile } : p)))
+  }
+
+  const markVerified = async (id: string) => {
+    const d = await api.markProfileVerified(id)
+    putProfile(d.profile)
+    return d.profile
   }
 
   const removeProfile = async (id: string) => {
     try {
       await api.deleteProfile(id)
-      const d = await api.listProfiles().catch(() => ({ profiles: [] }))
-      const list = d.profiles || []
-      setProfiles(list)
+      const list = await refreshProfiles()
       if (selectedProfileId === id) {
         setSmtpPass('')
-        // The server promotes another sender when the default is removed;
-        // load it immediately so the form never ends up sender-less.
-        const next = list.find((p: any) => p.isDefault) || list[0]
-        if (next) {
-          setProviderType(next.providerType)
-          setFromName(next.fromName || '')
-          setFromEmail(next.fromEmail || '')
-          setSmtpUser(next.smtpUser || '')
-          setSelectedProfileId(next.id)
-          if (next.smtpHost) setSmtpHost(next.smtpHost)
-          if (next.smtpPort) { setSmtpPort(String(next.smtpPort)); setSmtpSecure(!!next.smtpSecure) }
-          setTestResult(next.hasPassword
-            ? { ok: true, message: `Switched to ${next.fromEmail || next.smtpUser} — its saved password will be used` }
-            : null)
-        } else {
+        // Prefer another authenticated sender so the campaign stays ready.
+        const next = list.find((p: any) => p.isAuthenticated) || list.find((p: any) => p.isDefault) || list[0]
+        if (next) useProfile(next)
+        else {
           setSelectedProfileId(null)
           setTestResult(null)
         }
@@ -443,10 +465,10 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
     }
   }
 
-  // Persist the current sender (encrypted server-side) so every new campaign
-  // starts already configured. Explicit saves always run; automatic saves
-  // (after a verified test or a launch) respect the remember switch.
-  const persistProfile = async (opts?: { silent?: boolean; force?: boolean }) => {
+  // Persist the current sender (encrypted server-side). Saving does not make
+  // it the default and does not mark it authenticated — only a successful SMTP
+  // check does that. First sender is promoted automatically by the server.
+  const persistProfile = async (opts?: { silent?: boolean; force?: boolean; setDefault?: boolean }) => {
     if (!smtpUser.trim()) {
       if (!opts?.silent) toast.error('Enter the SMTP username before saving this sender')
       return null
@@ -472,23 +494,76 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
         smtpSecure,
         smtpUser,
         smtpPass: smtpPass || undefined,
-        setDefault: true,
+        setDefault: opts?.setDefault === true,
       })
-      setProfiles((prev) => [
-        d.profile,
-        ...prev
+      setProfiles((prev) => {
+        const others = prev
           .filter((p) => p.id !== d.profile.id)
-          .map((p) => ({ ...p, isDefault: false })),
-      ])
+          .map((p) => (d.profile.isDefault ? { ...p, isDefault: false } : p))
+        return [d.profile, ...others]
+      })
       setSelectedProfileId(d.profile.id)
       setRememberPass(true)
-      if (!opts?.silent) toast.success('Sender saved — next campaign fills itself in automatically')
+      if (!opts?.silent) toast.success('Sender saved — verify it to make it available to campaigns')
       return d.profile
     } catch (e: any) {
       if (!opts?.silent) toast.error(e.message || 'Could not save this sender')
       return null
     } finally {
       setSavingSender(false)
+    }
+  }
+
+  // Clears only the sender form. Campaign content is untouched, and no saved
+  // sender is selected until this new one is tested and saved.
+  const startNewSender = () => {
+    setSelectedProfileId(null)
+    setFromName('')
+    setFromEmail('')
+    setProviderType('gmail')
+    setSmtpHost('smtp.gmail.com')
+    setSmtpPort('465')
+    setSmtpSecure(true)
+    setSmtpUser('')
+    setSmtpPass('')
+    setRememberPass(true)
+    setTestResult(null)
+    toast.message('New sender — enter the details, then click Test connection')
+    requestAnimationFrame(() => smtpUserRef.current?.focus())
+  }
+
+  // Verifies a saved sender with its encrypted password, then records the
+  // server-side result so it appears in the campaign chooser immediately.
+  const verifySavedProfile = async (p: any) => {
+    setAuthenticatingProfileId(p.id)
+    setTestResult(null)
+    try {
+      const res = await api.testSmtp({ profileId: p.id })
+      if (!res.ok) throw new Error(res.error || 'SMTP verification failed')
+      const verified = await markVerified(p.id)
+      useProfile({ ...p, ...verified })
+      setTestResult({ ok: true, message: `${verified.fromEmail || verified.smtpUser} verified — ready for campaigns` })
+      toast.success('Sender verified — it is now available for campaigns')
+    } catch (e: any) {
+      setTestResult({ ok: false, message: e.message || 'Verification failed' })
+      toast.error(e.message || 'Could not verify this sender')
+    } finally {
+      setAuthenticatingProfileId(null)
+    }
+  }
+
+  const submitRename = async () => {
+    if (!renamingProfileId || !renameValue.trim()) return
+    setRenaming(true)
+    try {
+      const d = await api.updateProfile({ id: renamingProfileId, name: renameValue.trim() })
+      putProfile(d.profile)
+      toast.success('Sender renamed')
+      setRenamingProfileId(null)
+    } catch (e: any) {
+      toast.error(e.message || 'Could not rename this sender')
+    } finally {
+      setRenaming(false)
     }
   }
 
@@ -816,7 +891,8 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
 
   // ── Test SMTP (wired to /api/smtp/test) ──
   const testSmtp = async () => {
-    const useSaved = !smtpPass && canSendWithoutTyping && !!selectedProfileId
+    const selected = profiles.find((p) => p.id === selectedProfileId)
+    const useSaved = !smtpPass && !!selected?.hasPassword && !!selectedProfileId
     if (!smtpUser || (!smtpPass && !useSaved)) return toast.error('Enter your email and app password first')
     setTesting(true)
     setTestResult(null)
@@ -824,15 +900,31 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
       const res = await api.testSmtp(useSaved
         ? { profileId: selectedProfileId }
         : { providerType, smtpUser, smtpPass, smtpHost, smtpPort: Number(smtpPort), smtpSecure })
-      setTestResult({ ok: res.ok, message: res.ok ? res.message || 'Connected' : res.error || 'Failed' })
-      if (res.ok) {
-        toast.success(useSaved ? 'Saved sender verified!' : 'SMTP connection verified!')
-        if (!useSaved) {
-          const saved = await persistProfile({ silent: true })
-          if (saved) toast.success('Sender saved — next campaign fills itself in automatically')
-        }
+      if (!res.ok) {
+        setTestResult({ ok: false, message: res.error || 'Failed' })
+        toast.error('SMTP test failed — see message')
+        return
       }
-      else toast.error('SMTP test failed — see message')
+
+      if (useSaved && selectedProfileId) {
+        const verified = await markVerified(selectedProfileId)
+        setTestResult({ ok: true, message: `${verified.fromEmail || verified.smtpUser} verified — ready for campaigns` })
+        toast.success('Saved sender verified and ready to use')
+        return
+      }
+
+      setTestResult({ ok: true, message: res.message || 'SMTP connection verified!' })
+      const saved = await persistProfile({ silent: true })
+      if (saved?.id) {
+        const verified = await markVerified(saved.id)
+        // Use the verified saved password from here on. Leaving the typed
+        // password in the form would re-save it at launch and clear the flag.
+        setSmtpPass('')
+        setTestResult({ ok: true, message: `${verified.fromEmail || verified.smtpUser} verified — available in the sender chooser` })
+        toast.success('Sender verified and added to your authenticated senders')
+      } else {
+        toast.success('SMTP connection verified — save the sender to add it to your chooser')
+      }
     } catch (e: any) {
       setTestResult({ ok: false, message: e.message })
       toast.error('SMTP test failed')
@@ -848,7 +940,9 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
     if (!subject.trim()) missing.push('subject (Compose)')
     if (!bodyHtml.trim()) missing.push('email body (Compose)')
     if (!fromEmail.trim()) missing.push('from email (Sender & SMTP)')
-    if (!smtpUser.trim() || (!smtpPass && !canSendWithoutTyping)) missing.push('SMTP login (Sender & SMTP)')
+    if (!smtpUser.trim() || (!smtpPass && !canSendWithoutTyping)) {
+      missing.push(smtpPass ? 'SMTP login (Sender & SMTP)' : 'an authenticated sender (or type the app password)')
+    }
     if (providerType === 'smtp' && (!smtpHost.trim() || !smtpPort.trim())) missing.push('custom SMTP host/port')
     if (missing.length > 0) {
       toast.error(`Missing: ${missing.join(', ')}`)
@@ -884,19 +978,22 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
       window.clearTimeout(draftTimer.current)
       api.saveDraft({ ...snapshot(), attachments: [] }).catch(() => {})
       api.saveSettings({ lastCampaign: { providerType, batchSize, batchDelayMs, perEmailDelayMs } }).catch(() => {})
-      // Save the sender before trying to start, so even an engine outage never
-      // costs the user their SMTP configuration again.
-      const savedProfile = smtpPass && rememberPass
-        ? await persistProfile({ silent: true })
-        : null
+      // A typed password is used for this campaign and, when remembered, saved
+      // to the library. An authenticated chooser selection always wins when no
+      // new password was typed.
+      let startProfileId = canSendWithoutTyping ? selectedProfileId : null
+      if (smtpPass && rememberPass) {
+        const saved = await persistProfile({ silent: true })
+        if (saved?.id) startProfileId = saved.id
+      }
       toast.success('Campaign created. Queueing delivery…')
       try {
-        if (savedProfile?.id) {
-          await api.startSessionWithProfile(session.id, savedProfile.id)
+        if (startProfileId) {
+          await api.startSessionWithProfile(session.id, startProfileId)
         } else if (smtpUser && smtpPass) {
           await api.startSession(session.id, smtpUser, smtpPass)
         } else {
-          await api.startSessionWithProfile(session.id, selectedProfileId!)
+          throw new Error('Choose an authenticated sender or enter the app password.')
         }
       } catch (startError: any) {
         // Do not strand the user on the wizard: the campaign is saved and the
@@ -912,15 +1009,13 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
     }
   }
 
-  const canSendWithoutTyping = !!selectedProfileId && profiles.some((p) => p.id === selectedProfileId && p.hasPassword)
-
   // Readiness checklist (powers Review tab + nav hints) — never blocks navigation
   const checks = [
     { label: 'Recipients added', done: recipients.length > 0, detail: recipients.length > 0 ? `${recipients.length} valid` : 'Go to Recipients', step: 0 },
     { label: 'Subject line', done: subject.trim() !== '', detail: subject || 'Go to Compose', step: 1 },
     { label: 'Email body', done: bodyHtml.trim() !== '', detail: bodyHtml ? `${bodyHtml.length} chars` : 'Go to Compose', step: 1 },
     { label: 'Sender identity', done: fromEmail.trim() !== '', detail: fromEmail || 'Go to Sender & SMTP', step: 3 },
-    { label: 'SMTP login', done: smtpUser.trim() !== '' && (smtpPass !== '' || canSendWithoutTyping), detail: smtpUser ? (canSendWithoutTyping && smtpPass === '' ? 'Saved password (no re-typing)' : smtpUser) : 'Go to Sender & SMTP', step: 3 },
+    { label: 'SMTP login', done: smtpUser.trim() !== '' && (smtpPass !== '' || canSendWithoutTyping), detail: canSendWithoutTyping && smtpPass === '' ? `Authenticated sender: ${selectedProfile?.fromEmail || selectedProfile?.smtpUser}` : smtpUser || 'Go to Sender & SMTP', step: 3 },
     { label: 'Attachments (optional)', done: true, detail: attachments.length > 0 ? `${attachments.length} file(s)` : 'None — optional', step: 2 },
   ]
   const missingCount = checks.filter((c) => !c.done).length
@@ -1508,7 +1603,7 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
                     <Badge variant="secondary" className="text-[10px]">Required</Badge>
                   </h2>
                   <p className="text-sm text-muted-foreground mt-1">
-                    Saved senders live in your database. Your default sender — including the encrypted app password — is filled in automatically every new campaign, so you only configure it once.
+                    Add a sender once, verify its SMTP login, then choose an authenticated sender for every campaign. Passwords stay encrypted in your database.
                   </p>
                 </div>
               </div>
@@ -1516,138 +1611,250 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
               <div className="rounded-lg border bg-muted/30 p-3 text-xs text-muted-foreground space-y-1">
                 <p className="font-medium text-foreground flex items-center gap-1.5"><Info className="h-3.5 w-3.5" /> What this step requires</p>
                 <ul className="list-disc pl-5 space-y-0.5">
+                  <li><b>Add new sender</b> — clears only the sender form so you can enter another identity.</li>
                   <li><b>From name + From email</b> — what recipients see in their inbox.</li>
                   <li><b>Provider</b> — pick by logo below; host/port auto-fill (Custom SMTP needs host + port).</li>
                   <li><b>SMTP username + app password</b> — never your normal login; use the help link for your provider.</li>
-                  <li><b>Save sender</b> — stores the sender and password encrypted in your database. The default is reused automatically; other saved senders are one click away.</li>
-                  <li><b>Test connection</b> — verifies before you launch. Throttling is optional but recommended.</li>
+                  <li><b>Test connection</b> — verifies and adds the sender to your authenticated chooser.</li>
+                  <li><b>Choose sender</b> — pick from all verified senders before you launch. Throttling is optional but recommended.</li>
                 </ul>
               </div>
 
-              {/* Saved senders — persistent, encrypted, reusable across campaigns */}
+              {/* Sender library — add, verify, rename, select, delete */}
               <div className="rounded-xl border bg-card p-4">
                 <div className="flex items-start justify-between gap-3 flex-wrap">
                   <div>
-                    <p className="text-sm font-medium flex items-center gap-2">
-                      <History className="h-4 w-4 text-brand" /> Saved senders
-                      <Badge variant="outline" className="text-[10px] tabular-nums">{profiles.length}</Badge>
+                    <p className="text-sm font-medium flex items-center gap-2 flex-wrap">
+                      <History className="h-4 w-4 text-brand" /> Sender library
+                      <Badge variant="outline" className="text-[10px] border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 tabular-nums">
+                        {authenticatedProfiles.length} ready
+                      </Badge>
+                      <Badge variant="outline" className="text-[10px] tabular-nums">{profiles.length} saved</Badge>
                     </p>
                     <p className="text-xs text-muted-foreground mt-0.5">
-                      Stored encrypted in your database. The default loads automatically in every new campaign; switch senders with one click.
+                      Add as many senders as you like. Only verified senders appear in the campaign chooser.
                     </p>
                   </div>
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    className="h-8 text-xs"
-                    onClick={() => persistProfile({ force: true })}
-                    disabled={savingSender || !smtpUser}
-                  >
-                    {savingSender ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />} Save current sender
-                  </Button>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      className="h-8 text-xs"
+                      onClick={() => persistProfile({ force: true })}
+                      disabled={savingSender || !smtpUser}
+                      title="Save the current form without verifying it"
+                    >
+                      {savingSender ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />} Save current sender
+                    </Button>
+                    <Button size="sm" className="h-8 text-xs" onClick={startNewSender}>
+                      <UserPlus className="h-3.5 w-3.5" /> Add new sender
+                    </Button>
+                  </div>
+                </div>
+
+                <div className="mt-3 rounded-lg border bg-background p-3">
+                  <div className="flex items-center justify-between gap-3 flex-wrap">
+                    <div>
+                      <p className="text-sm font-medium">Sender for this campaign</p>
+                      <p className="text-xs text-muted-foreground">Choose from your authenticated senders.</p>
+                    </div>
+                    <Select
+                      value={selectedProfileId || undefined}
+                      onValueChange={(id) => {
+                        const p = profiles.find((x) => x.id === id)
+                        if (p) useProfile(p)
+                      }}
+                    >
+                      <SelectTrigger className="h-8 w-64 text-xs" aria-label="Choose an authenticated sender">
+                        <SelectValue placeholder="Choose an authenticated sender" />
+                      </SelectTrigger>
+                      <SelectContent>
+                        {authenticatedProfiles.length === 0 ? (
+                          <SelectItem value="_none" disabled>No authenticated senders yet</SelectItem>
+                        ) : (
+                          authenticatedProfiles.map((p) => (
+                            <SelectItem key={p.id} value={p.id}>
+                              {p.name || p.fromName || p.fromEmail} — {p.fromEmail || p.smtpUser}
+                            </SelectItem>
+                          ))
+                        )}
+                      </SelectContent>
+                    </Select>
+                  </div>
+                  {selectedProfileId && !canSendWithoutTyping && (
+                    <p className="mt-2 text-xs text-amber-600 dark:text-amber-400 flex items-center gap-1.5">
+                      <AlertTriangle className="h-3.5 w-3.5" />
+                      This sender is not authenticated yet. Verify it below or type its app password to launch.
+                    </p>
+                  )}
                 </div>
 
                 {profiles.length === 0 ? (
                   <div className="mt-3 rounded-lg border border-dashed px-3 py-4 text-xs text-muted-foreground">
-                    No saved senders yet. Fill in the form below once and press <b>Save current sender</b>. From then on it is filled in automatically — even after you log off or come back later.
+                    No senders yet. Click <b>Add new sender</b>, enter the details, then press <b>Test connection</b>. Verified senders stay available after logout, refresh and redeploy.
                   </div>
                 ) : (
                   <div className="mt-3 space-y-2">
-                    {profiles.map((p) => {
-                      const inUse = selectedProfileId === p.id
-                      const provider = PROVIDERS.find((x) => x.value === p.providerType) || activeProvider
-                      return (
-                        <div
-                          key={p.id}
-                          className={`rounded-lg border p-3 flex items-center gap-3 flex-wrap transition-colors ${
-                            inUse ? 'border-brand/60 bg-blue-50/50 dark:bg-blue-500/10' : 'bg-background'
-                          }`}
-                        >
-                          <ProviderLogo provider={provider} size={22} />
-                          <div className="min-w-0 flex-1">
-                            <p className="text-sm font-medium flex items-center gap-2 flex-wrap">
-                              <span className="truncate">{p.fromName || p.name || p.smtpUser}</span>
-                              {p.isDefault && <Badge variant="outline" className="text-[10px] border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300">Default</Badge>}
-                              {inUse && <Badge variant="outline" className="text-[10px] border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">In use</Badge>}
-                              {p.hasPassword ? (
-                                <span className="inline-flex items-center gap-1 text-[11px] font-normal text-emerald-600 dark:text-emerald-400">
-                                  <CheckCircle2 className="h-3 w-3" /> password saved
-                                </span>
+                    {[...profiles]
+                      .sort((a, b) => Number(b.isAuthenticated) - Number(a.isAuthenticated))
+                      .map((p) => {
+                        const inUse = selectedProfileId === p.id
+                        const ready = Boolean(p.hasPassword && p.verifiedAt)
+                        const provider = PROVIDERS.find((x) => x.value === p.providerType) || activeProvider
+                        return (
+                          <div
+                            key={p.id}
+                            className={`rounded-lg border p-3 flex items-center gap-3 flex-wrap transition-colors ${
+                              inUse ? 'border-brand/60 bg-blue-50/50 dark:bg-blue-500/10' : 'bg-background'
+                            }`}
+                          >
+                            <ProviderLogo provider={provider} size={22} />
+                            <div className="min-w-0 flex-1">
+                              <p className="text-sm font-medium flex items-center gap-2 flex-wrap">
+                                <span className="truncate">{p.name || p.fromName || p.smtpUser}</span>
+                                {p.isDefault && <Badge variant="outline" className="text-[10px] border-blue-500/30 bg-blue-500/10 text-blue-700 dark:text-blue-300">Default</Badge>}
+                                {inUse && <Badge variant="outline" className="text-[10px] border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300">In use</Badge>}
+                                {ready ? (
+                                  <span className="inline-flex items-center gap-1 text-[11px] font-normal text-emerald-600 dark:text-emerald-400">
+                                    <CheckCircle2 className="h-3 w-3" /> Verified
+                                  </span>
+                                ) : p.hasPassword ? (
+                                  <span className="text-[11px] font-normal text-amber-600 dark:text-amber-400">Needs verification</span>
+                                ) : (
+                                  <span className="text-[11px] font-normal text-amber-600 dark:text-amber-400">No password</span>
+                                )}
+                              </p>
+                              <p className="text-xs text-muted-foreground truncate">
+                                {p.fromEmail || p.smtpUser} · {provider.label}
+                                {p.smtpHost ? ` · ${p.smtpHost}` : ''}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              {ready ? (
+                                <Button
+                                  size="sm"
+                                  variant={inUse ? 'secondary' : 'outline'}
+                                  className="h-7 text-xs"
+                                  onClick={() => useProfile(p)}
+                                  disabled={inUse}
+                                  title="Use this authenticated sender for the campaign"
+                                >
+                                  {inUse ? 'In use' : 'Use'}
+                                </Button>
+                              ) : p.hasPassword ? (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-xs"
+                                  onClick={() => verifySavedProfile(p)}
+                                  disabled={authenticatingProfileId === p.id}
+                                  title="Verify the saved password with SMTP, then use this sender"
+                                >
+                                  {authenticatingProfileId === p.id ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />}
+                                  Verify &amp; use
+                                </Button>
                               ) : (
-                                <span className="text-[11px] font-normal text-amber-600 dark:text-amber-400">no password</span>
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  className="h-7 text-xs"
+                                  onClick={() => useProfile(p)}
+                                  disabled={inUse}
+                                  title="Load this sender, then add its app password"
+                                >
+                                  {inUse ? 'In use' : 'Use'}
+                                </Button>
                               )}
-                            </p>
-                            <p className="text-xs text-muted-foreground truncate">
-                              {p.fromEmail || p.smtpUser} · {provider.label}
-                              {p.smtpHost ? ` · ${p.smtpHost}` : ''}
-                            </p>
-                          </div>
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            <Button
-                              size="sm"
-                              variant={inUse ? 'secondary' : 'outline'}
-                              className="h-7 text-xs"
-                              onClick={() => useProfile(p)}
-                              disabled={inUse}
-                              title={p.hasPassword ? 'Use this sender with its saved password' : 'Use this sender — add a password to send'}
-                            >
-                              {inUse ? 'In use' : 'Use'}
-                            </Button>
-                            {!p.isDefault && (
-                              <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => makeDefault(p.id)}>
-                                Make default
+                              <Button
+                                size="icon"
+                                variant="ghost"
+                                className="h-7 w-7 text-muted-foreground"
+                                aria-label={`Rename ${p.name || p.fromEmail || p.smtpUser}`}
+                                title="Rename sender"
+                                onClick={() => { setRenamingProfileId(p.id); setRenameValue(p.name || p.fromName || '') }}
+                              >
+                                <PenLine className="h-3.5 w-3.5" />
                               </Button>
-                            )}
-                            {p.hasPassword && (
+                              {ready && !p.isDefault && (
+                                <Button size="sm" variant="ghost" className="h-7 text-xs" onClick={() => makeDefault(p.id)}>
+                                  Make default
+                                </Button>
+                              )}
+                              {p.hasPassword && (
+                                <AlertDialog>
+                                  <AlertDialogTrigger asChild>
+                                    <Button size="sm" variant="ghost" className="h-7 text-xs text-muted-foreground">
+                                      Revoke password
+                                    </Button>
+                                  </AlertDialogTrigger>
+                                  <AlertDialogContent>
+                                    <AlertDialogHeader>
+                                      <AlertDialogTitle>Revoke the saved password?</AlertDialogTitle>
+                                      <AlertDialogDescription>
+                                        The sender details stay saved, but the encrypted app password is deleted. You will need to type it again and verify the sender before sending.
+                                      </AlertDialogDescription>
+                                    </AlertDialogHeader>
+                                    <AlertDialogFooter>
+                                      <AlertDialogCancel>Keep password</AlertDialogCancel>
+                                      <AlertDialogAction className="bg-destructive text-white hover:bg-destructive/90" onClick={() => forgetPassword(p.id)}>
+                                        Revoke password
+                                      </AlertDialogAction>
+                                    </AlertDialogFooter>
+                                  </AlertDialogContent>
+                                </AlertDialog>
+                              )}
                               <AlertDialog>
                                 <AlertDialogTrigger asChild>
-                                  <Button size="sm" variant="ghost" className="h-7 text-xs text-muted-foreground">
-                                    Revoke password
+                                  <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-destructive" aria-label={`Remove saved sender ${p.fromEmail || p.smtpUser}`}>
+                                    <Trash2 className="h-3.5 w-3.5" />
                                   </Button>
                                 </AlertDialogTrigger>
                                 <AlertDialogContent>
                                   <AlertDialogHeader>
-                                    <AlertDialogTitle>Revoke the saved password?</AlertDialogTitle>
+                                    <AlertDialogTitle>Remove this saved sender?</AlertDialogTitle>
                                     <AlertDialogDescription>
-                                      The sender details stay saved, but the encrypted app password is deleted. You will need to type it again before sending with this sender.
+                                      This deletes {p.fromEmail || p.smtpUser} and its encrypted password from your database. You can add it again later.
                                     </AlertDialogDescription>
                                   </AlertDialogHeader>
                                   <AlertDialogFooter>
-                                    <AlertDialogCancel>Keep password</AlertDialogCancel>
-                                    <AlertDialogAction className="bg-destructive text-white hover:bg-destructive/90" onClick={() => forgetPassword(p.id)}>
-                                      Revoke password
+                                    <AlertDialogCancel>Keep sender</AlertDialogCancel>
+                                    <AlertDialogAction className="bg-destructive text-white hover:bg-destructive/90" onClick={() => removeProfile(p.id)}>
+                                      Remove sender
                                     </AlertDialogAction>
                                   </AlertDialogFooter>
                                 </AlertDialogContent>
                               </AlertDialog>
-                            )}
-                            <AlertDialog>
-                              <AlertDialogTrigger asChild>
-                                <Button size="icon" variant="ghost" className="h-7 w-7 text-muted-foreground hover:text-destructive" aria-label={`Remove saved sender ${p.fromEmail || p.smtpUser}`}>
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </Button>
-                              </AlertDialogTrigger>
-                              <AlertDialogContent>
-                                <AlertDialogHeader>
-                                  <AlertDialogTitle>Remove this saved sender?</AlertDialogTitle>
-                                  <AlertDialogDescription>
-                                    This deletes {p.fromEmail || p.smtpUser} and its encrypted password from your database. You can save it again later.
-                                  </AlertDialogDescription>
-                                </AlertDialogHeader>
-                                <AlertDialogFooter>
-                                  <AlertDialogCancel>Keep sender</AlertDialogCancel>
-                                  <AlertDialogAction className="bg-destructive text-white hover:bg-destructive/90" onClick={() => removeProfile(p.id)}>
-                                    Remove sender
-                                  </AlertDialogAction>
-                                </AlertDialogFooter>
-                              </AlertDialogContent>
-                            </AlertDialog>
+                            </div>
                           </div>
-                        </div>
-                      )
-                    })}
+                        )
+                      })}
                   </div>
                 )}
+
+                <Dialog open={!!renamingProfileId} onOpenChange={(open) => { if (!open) setRenamingProfileId(null) }}>
+                  <DialogContent>
+                    <DialogHeader>
+                      <DialogTitle>Rename sender</DialogTitle>
+                    </DialogHeader>
+                    <div className="space-y-2">
+                      <Label htmlFor="sender-rename">Name</Label>
+                      <Input
+                        id="sender-rename"
+                        value={renameValue}
+                        onChange={(e) => setRenameValue(e.target.value)}
+                        placeholder="e.g. Work Gmail"
+                        onKeyDown={(e) => { if (e.key === 'Enter') submitRename() }}
+                      />
+                      <p className="text-xs text-muted-foreground">Only the label changes — the SMTP login and verification are kept.</p>
+                    </div>
+                    <DialogFooter>
+                      <Button variant="outline" onClick={() => setRenamingProfileId(null)}>Cancel</Button>
+                      <Button onClick={submitRename} disabled={renaming || !renameValue.trim()}>
+                        {renaming ? <Loader2 className="h-4 w-4 animate-spin" /> : null} Save name
+                      </Button>
+                    </DialogFooter>
+                  </DialogContent>
+                </Dialog>
               </div>
 
               <div className="grid sm:grid-cols-2 gap-3">
@@ -1719,7 +1926,7 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
               <div className="grid sm:grid-cols-2 gap-3">
                 <div>
                   <Label htmlFor="smtp-user">Email / SMTP username <span className="text-rose-500">*</span></Label>
-                  <Input id="smtp-user" value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} placeholder="Your SMTP username" className="mt-1" autoComplete="username" />
+                  <Input ref={smtpUserRef} id="smtp-user" value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} placeholder="Your SMTP username" className="mt-1" autoComplete="username" />
                 </div>
                 <div>
                   <Label htmlFor="smtp-pass">App password <span className="text-rose-500">*</span></Label>
@@ -1731,14 +1938,21 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
                 <input type="checkbox" checked={rememberPass} onChange={(e) => setRememberPass(e.target.checked)} className="h-4 w-4 mt-0.5 rounded cursor-pointer" />
                 <span>
                   <b className="text-foreground">Save this sender automatically</b> — the password is encrypted in your sender library and stays available on every visit. If this is unchecked, the campaign still stores an encrypted temporary copy in Neon for up to seven days so background delivery and retries can finish.
-                  {selectedProfileId && profiles.some((p) => p.id === selectedProfileId && p.hasPassword) && (
-                    <span className="block mt-0.5 text-emerald-600 font-medium">✓ A password is already saved for {smtpUser || 'this sender'} — you can launch without typing it.</span>
-                  )}
+                  {canSendWithoutTyping ? (
+                    <span className="block mt-0.5 text-emerald-600 font-medium">✓ {selectedProfile?.name || selectedProfile?.fromEmail || smtpUser} is authenticated — you can launch without typing a password.</span>
+                  ) : selectedProfile?.hasPassword ? (
+                    <span className="block mt-0.5 text-amber-600 font-medium">A password is saved, but this sender still needs a successful Test connection.</span>
+                  ) : null}
                 </span>
               </label>
 
               <div className="flex items-center gap-3 flex-wrap">
-                <Button variant="outline" onClick={testSmtp} disabled={testing || !smtpUser || (!smtpPass && !canSendWithoutTyping)}>
+                <Button
+                  variant="outline"
+                  onClick={testSmtp}
+                  disabled={testing || !smtpUser || (!smtpPass && !selectedProfile?.hasPassword)}
+                  title="Verify the SMTP login and add the sender to your authenticated chooser"
+                >
                   {testing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Zap className="h-4 w-4" />} Test connection
                 </Button>
                 <Button
@@ -1834,6 +2048,44 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
                   </div>
                 </div>
               )}
+
+              {/* Sender choice is still editable at launch time */}
+              <div className="rounded-xl border bg-card p-4">
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div>
+                    <p className="text-sm font-medium flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-brand" /> Sender for this campaign</p>
+                    <p className="text-xs text-muted-foreground mt-0.5">
+                      {canSendWithoutTyping
+                        ? `Using ${selectedProfile?.name || selectedProfile?.fromEmail || selectedProfile?.smtpUser} with its verified saved password.`
+                        : smtpPass
+                          ? `Using ${smtpUser || 'the typed SMTP login'} for this send.`
+                          : 'Choose an authenticated sender or go back to Sender & SMTP.'}
+                    </p>
+                  </div>
+                  <Select
+                    value={selectedProfileId || undefined}
+                    onValueChange={(id) => {
+                      const p = profiles.find((x) => x.id === id)
+                      if (p) useProfile(p)
+                    }}
+                  >
+                    <SelectTrigger className="h-8 w-64 text-xs" aria-label="Choose an authenticated sender">
+                      <SelectValue placeholder="Choose an authenticated sender" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {authenticatedProfiles.length === 0 ? (
+                        <SelectItem value="_none" disabled>No authenticated senders yet</SelectItem>
+                      ) : (
+                        authenticatedProfiles.map((p) => (
+                          <SelectItem key={p.id} value={p.id}>
+                            {p.name || p.fromName || p.fromEmail} — {p.fromEmail || p.smtpUser}
+                          </SelectItem>
+                        ))
+                      )}
+                    </SelectContent>
+                  </Select>
+                </div>
+              </div>
 
               {/* Readiness checklist — each row jumps to its step */}
               <div className="space-y-2">

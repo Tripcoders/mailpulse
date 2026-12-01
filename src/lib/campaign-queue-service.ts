@@ -2,6 +2,7 @@ import { db } from '@/lib/db'
 import { currentWorkspaceContext } from '@/lib/workspace-store'
 import { decryptSecret, encryptSecret, hasStableEncryptionKey } from '@/lib/crypto'
 import { normalizeSmtpPassword, resolveSmtpSettings } from '@/lib/smtp'
+import { ensureSmtpProfileSchema } from '@/lib/smtp-profile-schema'
 import { createCampaignRunId, enqueueCampaignBatch } from '@/lib/campaign-queue'
 import type { ProviderType } from '@/lib/types'
 
@@ -53,6 +54,7 @@ export async function logCampaign(
 }
 
 async function resolveCredential(session: any, input?: CampaignSmtpInput): Promise<ResolvedCredential> {
+  await ensureSmtpProfileSchema()
   if (!hasStableEncryptionKey()) {
     throw new CampaignStartError(
       'SMTP credential encryption is not configured. Add a stable SECRET_KEY of at least 32 characters to the MailPulse app, then redeploy.',

@@ -175,6 +175,8 @@ export const api = {
   listProfiles: () => http<{ profiles: any[] }>('/api/smtp/profiles'),
   saveProfile: (p: any) => http<{ profile: any }>('/api/smtp/profiles', { method: 'POST', body: JSON.stringify(p) }),
   updateProfile: (p: any) => http<{ profile: any }>('/api/smtp/profiles', { method: 'PATCH', body: JSON.stringify(p) }),
+  markProfileVerified: (id: string) =>
+    http<{ profile: any }>('/api/smtp/profiles', { method: 'PATCH', body: JSON.stringify({ id, verified: true }) }),
   deleteProfile: (id: string) => http<{ ok: boolean }>(`/api/smtp/profiles?id=${encodeURIComponent(id)}`, { method: 'DELETE' }),
   getSettings: () => http<{ settings: Record<string, any> }>('/api/settings'),
   saveSettings: (settings: Record<string, unknown>) => http<{ ok: boolean }>('/api/settings', { method: 'PUT', body: JSON.stringify(settings) }),

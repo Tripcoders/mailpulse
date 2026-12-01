@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
+import { ensureSmtpProfileSchema } from '@/lib/smtp-profile-schema'
 import { withWorkspace } from '@/lib/workspace-context'
 
 export const runtime = 'nodejs'
@@ -59,9 +60,10 @@ export const POST = withWorkspace(async (req: NextRequest) => {
     const suggestions: any[] = []
     const email = String(fromEmail).trim()
 
-    // Smart preset from DB — the last/default remembered profile.
+    // Smart preset from DB — the last/default authenticated sender.
+    await ensureSmtpProfileSchema().catch(() => {})
     const defaultProfile = await db.smtpProfile.findFirst({
-      where: { isDefault: true, smtpPassEnc: { not: '' } },
+      where: { isDefault: true, smtpPassEnc: { not: '' }, verifiedAt: { not: null } },
       orderBy: { lastUsedAt: 'desc' },
     }).catch(() => null)
     if (defaultProfile && String(providerType || '').toLowerCase() !== defaultProfile.providerType) {
