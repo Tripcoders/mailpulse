@@ -8,15 +8,15 @@ const BRAND_SIZES = {
   sm: {
     iconWidth: 41,
     iconHeight: 32,
-    wordmarkSize: 16,
-    wordmarkWidth: 82,
+    wordmarkSize: 18,
+    wordmarkWidth: 92,
     gap: 6,
   },
   md: {
     iconWidth: 51,
     iconHeight: 40,
-    wordmarkSize: 20,
-    wordmarkWidth: 102,
+    wordmarkSize: 22,
+    wordmarkWidth: 112,
     gap: 8,
   },
 } as const
@@ -52,7 +52,7 @@ export function BrandLogo({ size = 'md', as: Tag = 'span', className }: BrandLog
         }}
       />
       <span
-        className="mailpulse-logo block shrink-0 whitespace-nowrap font-bold"
+        className="mailpulse-logo block shrink-0 whitespace-nowrap font-normal"
         style={{
           width: s.wordmarkWidth,
           fontSize: s.wordmarkSize,
@@ -60,7 +60,7 @@ export function BrandLogo({ size = 'md', as: Tag = 'span', className }: BrandLog
           letterSpacing: 0,
         }}
       >
-        MailPulse
+        MailPulse.
       </span>
     </Tag>
   )

@@ -1060,6 +1060,13 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
   })()
 
   const activeProvider = PROVIDERS.find((p) => p.value === providerType)!
+  // Custom SMTP still often uses a Gmail login, so offer the Gmail deep link
+  // there too instead of leaving the field without a shortcut.
+  const passwordPage = activeProvider.helpUrl
+    ? { url: activeProvider.helpUrl, label: `Open ${activeProvider.label} app password page ↗` }
+    : /@gmail\.com$/i.test(smtpUser.trim())
+      ? { url: PROVIDERS[0].helpUrl || '', label: 'Open Gmail app password page ↗' }
+      : null
 
   // Blocking gate: no edits (paste, upload, template pick) are possible until
   // all saved state has arrived, so nothing can be silently overwritten.
@@ -1614,7 +1621,7 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
                   <li><b>Add new sender</b> — clears only the sender form so you can enter another identity.</li>
                   <li><b>From name + From email</b> — what recipients see in their inbox.</li>
                   <li><b>Provider</b> — pick by logo below; host/port auto-fill (Custom SMTP needs host + port).</li>
-                  <li><b>SMTP username + app password</b> — never your normal login; use the help link for your provider.</li>
+                  <li><b>SMTP username + app password</b> — never your normal login; use the app password page link beside the field.</li>
                   <li><b>Test connection</b> — verifies and adds the sender to your authenticated chooser.</li>
                   <li><b>Choose sender</b> — pick from all verified senders before you launch. Throttling is optional but recommended.</li>
                 </ul>
@@ -1928,8 +1935,21 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
                   <Label htmlFor="smtp-user">Email / SMTP username <span className="text-rose-500">*</span></Label>
                   <Input ref={smtpUserRef} id="smtp-user" value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} placeholder="Your SMTP username" className="mt-1" autoComplete="username" />
                 </div>
-                <div>
-                  <Label htmlFor="smtp-pass">App password <span className="text-rose-500">*</span></Label>
+                <div className="min-w-0">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <Label htmlFor="smtp-pass">App password <span className="text-rose-500">*</span></Label>
+                    {passwordPage && (
+                      <a
+                        href={passwordPage.url}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-[11px] font-medium text-brand underline underline-offset-2"
+                        title={`${passwordPage.label} (opens in a new tab)`}
+                      >
+                        {passwordPage.label}
+                      </a>
+                    )}
+                  </div>
                   <Input id="smtp-pass" type="password" value={smtpPass} onChange={(e) => setSmtpPass(e.target.value)} placeholder={canSendWithoutTyping ? 'Saved — leave empty to send with it' : 'Paste your app password'} className="mt-1" autoComplete="current-password" />
                 </div>
               </div>
@@ -1968,11 +1988,6 @@ export function Wizard({ onLaunched, onCancel, initialName, initialColor, initia
                     {testResult.ok ? <CheckCircle2 className="h-4 w-4 shrink-0" /> : <AlertTriangle className="h-4 w-4 shrink-0" />}
                     {testResult.message}
                   </span>
-                )}
-                {activeProvider.helpUrl && (
-                  <a href={activeProvider.helpUrl} target="_blank" rel="noreferrer" className="text-xs text-brand underline ml-auto">
-                    {activeProvider.helpLabel}
-                  </a>
                 )}
               </div>
 
