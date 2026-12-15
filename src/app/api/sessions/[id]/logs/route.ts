@@ -11,8 +11,9 @@ export const GET = withWorkspace(async (req: NextRequest, { params }: { params: 
   const limit = Math.min(1000, Math.max(1, Number(searchParams.get('limit') || '500')))
   const logs = await db.sendLog.findMany({
     where: { sessionId: id },
-    orderBy: { createdAt: 'asc' },
+    orderBy: { createdAt: 'desc' },
     take: limit,
   })
+  logs.reverse()
   return NextResponse.json({ logs })
 })
