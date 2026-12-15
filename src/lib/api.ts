@@ -159,7 +159,11 @@ export const api = {
   startSessionWithProfile: (id: string, profileId: string) =>
     http<{ ok: boolean }>(`/api/sessions/${id}/start`, { method: 'POST', body: JSON.stringify({ profileId }), timeoutMs: 65000 }),
   pauseSession: (id: string) => http<{ ok: boolean }>(`/api/sessions/${id}/pause`, { method: 'POST' }),
-  resumeSession: (id: string) => http<{ ok: boolean }>(`/api/sessions/${id}/resume`, { method: 'POST', timeoutMs: 65000 }),
+  resumeSession: (id: string, credentials?: { smtpUser?: string; smtpPass?: string; profileId?: string }) =>
+    http<{ ok: boolean; status?: string; recipientCount?: number; alreadyRunning?: boolean }>(
+      `/api/sessions/${id}/resume`,
+      { method: 'POST', timeoutMs: 65000, ...(credentials ? { body: JSON.stringify(credentials) } : {}) },
+    ),
   cancelSession: (id: string) => http<{ ok: boolean }>(`/api/sessions/${id}/cancel`, { method: 'POST' }),
   resendSession: (id: string, credentials?: { smtpUser: string; smtpPass: string }) =>
     http<{ ok: boolean; status?: string; recipientCount?: number; alreadyRunning?: boolean }>(

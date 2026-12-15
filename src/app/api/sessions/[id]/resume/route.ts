@@ -14,8 +14,12 @@ export const POST = withWorkspace(async (req: NextRequest, { params }: { params:
     if (session.status !== 'paused') {
       return NextResponse.json({ error: 'Only a paused campaign can be resumed. Restart it with credentials if it has stopped.' }, { status: 409 })
     }
+    const body = await req.json().catch(() => null)
     try {
-      return NextResponse.json(await startQueuedCampaign(id), { status: 202 })
+      return NextResponse.json(
+        await startQueuedCampaign(id, body && typeof body === 'object' ? body : undefined),
+        { status: 202 },
+      )
     } catch (error) {
       if (error instanceof CampaignStartError) return NextResponse.json({ error: error.message }, { status: error.status })
       console.error('Campaign resume failed:', error instanceof Error ? error.name : 'UnknownError')

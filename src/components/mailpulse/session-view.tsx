@@ -37,7 +37,7 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
   const [acting, setActing] = useState<string | null>(null)
   const [refreshKey, setRefreshKey] = useState(0)
   const [restartOpen, setRestartOpen] = useState(false)
-  const [restartAction, setRestartAction] = useState<'restart' | 'resend'>('restart')
+  const [restartAction, setRestartAction] = useState<'restart' | 'resend' | 'resume'>('restart')
   const [restartUser, setRestartUser] = useState('')
   const [restartPass, setRestartPass] = useState('')
   const [restarting, setRestarting] = useState(false)
@@ -155,6 +155,9 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
   const pct = total > 0 ? Math.round(((sent + failed) / total) * 100) : 0
   const isRunning = status === 'running'
   const isPaused = status === 'paused'
+  const pauseReason = isPaused
+    ? [...liveLogs].reverse().find((l) => l.level === 'warn' || l.level === 'error')?.message
+    : undefined
   const isActive = isRunning || isPaused || status === 'queued'
   const hasFailed = failed > 0
   // Can restart a non-active session if there are pending recipients (e.g. SMTP verify failed, or cancelled mid-run)
@@ -170,6 +173,9 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
       if (restartAction === 'resend') {
         await api.resendSession(sessionId, { smtpUser: restartUser.trim(), smtpPass: restartPass.trim() })
         toast.success('Failed recipients queued for retry.')
+      } else if (restartAction === 'resume') {
+        await api.resumeSession(sessionId, { smtpUser: restartUser.trim(), smtpPass: restartPass.trim() })
+        toast.success('Campaign resumed.')
       } else {
         await api.startSession(sessionId, restartUser.trim(), restartPass.trim())
         toast.success('Campaign queued with the updated sender credentials.')
@@ -177,11 +183,35 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
       setRestartOpen(false)
       setRestartPass('')
       setTimeout(loadSession, 500)
+      setRefreshKey((k) => k + 1)
       onSessionUpdated()
     } catch (e: any) {
       toast.error(e.message || 'Failed to restart')
     } finally {
       setRestarting(false)
+    }
+  }
+
+  const resumeCampaign = async () => {
+    setActing('Resume')
+    try {
+      await api.resumeSession(sessionId)
+      toast.success('Campaign resumed')
+      setTimeout(loadSession, 500)
+      setRefreshKey((k) => k + 1)
+      onSessionUpdated()
+    } catch (error: any) {
+      const message = error?.message || 'Campaign could not be resumed.'
+      if (/SMTP credentials|credentials again|expired|could not be decrypted|authentication failed|Enter the sender credentials/i.test(message)) {
+        setRestartAction('resume')
+        setRestartUser((session?.fromEmail || '').trim())
+        setRestartOpen(true)
+        toast.info('Enter the sender credentials to resume this campaign.')
+      } else {
+        toast.error(message)
+      }
+    } finally {
+      setActing(null)
     }
   }
 
@@ -268,7 +298,7 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
             </Button>
           )}
           {isPaused && (
-            <Button variant="outline" size="sm" onClick={() => act(api.resumeSession.bind(null, sessionId), 'Resume')} disabled={!!acting}>
+            <Button variant="outline" size="sm" onClick={resumeCampaign} disabled={!!acting}>
               {acting === 'Resume' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Resume
             </Button>
           )}
@@ -337,7 +367,25 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
 
       {/* Live logs + details */}
       <div className="grid lg:grid-cols-3 gap-4">
-        <div className="lg:col-span-2">
+        <div className="lg:col-span-2 space-y-3">
+          {isPaused && (
+            <div className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+              <div className="flex items-start justify-between gap-3 flex-wrap">
+                <div className="min-w-0">
+                  <p className="font-medium">Campaign paused{pending > 0 ? ` - ${pending.toLocaleString()} recipient${pending === 1 ? '' : 's'} still pending` : ''}.</p>
+                  <p className="mt-1 text-xs text-amber-800">{pauseReason || 'Use Resume to continue from where it stopped. If credentials expired, you will be asked to re-enter them without restarting sent emails.'}</p>
+                </div>
+                <div className="flex items-center gap-2">
+                  <Button size="sm" variant="outline" className="border-amber-300 bg-white text-amber-900 hover:bg-amber-100" onClick={() => { setRestartAction('resume'); setRestartUser((session?.fromEmail || '').trim()); setRestartOpen(true) }} disabled={!!acting}>
+                    Use different credentials
+                  </Button>
+                  <Button size="sm" className="bg-amber-600 text-white hover:bg-amber-700" onClick={resumeCampaign} disabled={!!acting}>
+                  {acting === 'Resume' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Resume campaign
+                  </Button>
+                </div>
+              </div>
+            </div>
+          )}
           <LiveLogs logs={liveLogs} connected={connected} live={isActive} onClear={clearLogs} />
         </div>
         <div className="space-y-4">
@@ -400,11 +448,13 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
       <Dialog open={restartOpen} onOpenChange={setRestartOpen}>
         <DialogContent>
           <DialogHeader>
-            <DialogTitle>{restartAction === 'resend' ? 'Retry failed recipients' : 'Restart campaign'}</DialogTitle>
+            <DialogTitle>{restartAction === 'resend' ? 'Retry failed recipients' : restartAction === 'resume' ? 'Resume campaign' : 'Restart campaign'}</DialogTitle>
             <DialogDescription>
               {restartAction === 'resend'
                 ? 'Re-enter your SMTP credentials to verify the sender and retry failed recipients. Any remaining pending recipients will also continue.'
-                : `This campaign has ${pending} pending recipient${pending === 1 ? '' : 's'}. Re-enter your SMTP credentials to retry sending. Only pending recipients will be processed.`}
+                : restartAction === 'resume'
+                  ? `This campaign is paused with ${pending} pending recipient${pending === 1 ? '' : 's'}. Re-enter your SMTP credentials to continue from where it stopped. Sent emails will not be sent again.`
+                  : `This campaign has ${pending} pending recipient${pending === 1 ? '' : 's'}. Re-enter your SMTP credentials to retry sending. Only pending recipients will be processed.`}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-3 py-2">
@@ -422,7 +472,7 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
             <Button variant="outline" onClick={() => setRestartOpen(false)} disabled={restarting}>Cancel</Button>
             <Button onClick={doRestart} disabled={restarting} className="bg-brand text-white hover:bg-blue-700">
               {restarting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
-              {restarting ? 'Starting…' : restartAction === 'resend' ? 'Verify & retry' : 'Start sending'}
+              {restarting ? 'Starting?' : restartAction === 'resend' ? 'Verify & retry' : restartAction === 'resume' ? 'Resume sending' : 'Start sending'}
             </Button>
           </DialogFooter>
         </DialogContent>
