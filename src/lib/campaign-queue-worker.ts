@@ -6,6 +6,7 @@ import { smtpVerificationError } from '@/lib/smtp'
 import { buildCampaignMessage, createCampaignTransporter, type CampaignMailSettings } from '@/lib/campaign-smtp'
 import { enqueueCampaignBatch, type CampaignQueueMessage } from '@/lib/campaign-queue'
 import { logCampaign } from '@/lib/campaign-queue-service'
+import { createCampaignAuditId, logCampaignAudit, redactEmail, safeAuditError } from '@/lib/campaign-audit'
 import { describeError, logDiagnostic } from '@/lib/diagnostic-logger'
 
 const LEASE_MS = 6 * 60 * 1000
@@ -37,9 +38,10 @@ function sleep(ms: number) {
 }
 
 function readError(error: unknown) {
-  const detail = error as { message?: unknown; code?: unknown; responseCode?: unknown; command?: unknown }
+  const detail = error as { message?: unknown; response?: unknown; code?: unknown; responseCode?: unknown; command?: unknown }
   return {
-    message: String(detail?.message || 'Unknown SMTP error').slice(0, 1000),
+    message: String(detail?.message || detail?.response || 'Unknown SMTP error').slice(0, 1000),
+    response: String(detail?.response || '').slice(0, 1000),
     code: String(detail?.code || ''),
     responseCode: Number(detail?.responseCode || 0),
     command: String(detail?.command || '').trim().toUpperCase(),
@@ -67,9 +69,20 @@ function escapeForRegExp(value: string) {
 
 function sanitizedSmtpError(error: unknown, smtpPass: string) {
   const detail = readError(error)
+  const raw = `${detail.message}${detail.response && detail.response !== detail.message ? ` | ${detail.response}` : ''}`
   return smtpPass
-    ? detail.message.replace(new RegExp(escapeForRegExp(smtpPass), 'g'), '[redacted]').slice(0, 1000)
-    : detail.message
+    ? raw.replace(new RegExp(escapeForRegExp(smtpPass), 'g'), '[redacted]').slice(0, 1000)
+    : raw.slice(0, 1000)
+}
+
+function smtpAuditError(error: unknown, smtpPass: string) {
+  const detail = readError(error)
+  return {
+    code: detail.code || null,
+    responseCode: detail.responseCode || null,
+    command: detail.command || null,
+    message: sanitizedSmtpError(error, smtpPass),
+  }
 }
 
 async function acquireLease(sessionId: string, ownerId: string) {
@@ -162,12 +175,19 @@ async function loadAttachments(sessionId: string) {
   }))
 }
 
-async function failCampaignSetup(sessionId: string, runId: string, message: string) {
+async function failCampaignSetup(sessionId: string, runId: string, auditId: string, message: string) {
   await db.emailSession.updateMany({
     where: { id: sessionId, queueRunId: runId, status: { in: ['queued', 'running'] } },
     data: { status: 'failed', completedAt: new Date() },
   })
   await logCampaign(sessionId, 'error', message)
+  await logCampaignAudit({
+    sessionId,
+    auditId,
+    event: 'setup_failed',
+    level: 'error',
+    details: { runId, reason: message },
+  })
 }
 
 async function deliverRecipient(
@@ -176,6 +196,7 @@ async function deliverRecipient(
   smtpPass: string,
   transporter: ReturnType<typeof createCampaignTransporter>['transporter'],
   attachments: Array<{ filename: string; content: Buffer; contentType: string }>,
+  auditId: string,
 ) {
   const claimToken = randomUUID()
   const claimed = await db.emailRecipient.updateMany({
@@ -271,6 +292,20 @@ async function deliverRecipient(
         : `Failed for ${recipient.email}: ${errorMessage}`,
       recipient.email,
     )
+    await logCampaignAudit({
+      sessionId: session.id,
+      auditId,
+      event: 'delivery_failed',
+      level: deliveryOutcomeUnknown || !isAuthFailure(lastError) ? 'warn' : 'error',
+      recipient: recipient.email,
+      details: {
+        recipient: redactEmail(recipient.email),
+        authFailure: isAuthFailure(lastError),
+        ambiguousDataFailure: deliveryOutcomeUnknown,
+        smtp: smtpAuditError(lastError, smtpPass),
+        message: errorMessage,
+      },
+    })
   }
   return { status: recordedFailure ? 'failed' as const : 'skipped' as const, authFailure: isAuthFailure(lastError), errorMessage }
 }
@@ -292,6 +327,14 @@ async function processCampaignMessage(message: CampaignQueueMessage) {
   }
 
   await runWithWorkspace(context, async () => {
+    const auditId = message.auditId || createCampaignAuditId()
+    await logCampaignAudit({
+      sessionId: message.sessionId,
+      auditId,
+      event: 'worker_started',
+      level: 'info',
+      details: { runId: message.runId, batchIndex: message.batchIndex },
+    })
     let session = await db.emailSession.findUnique({ where: { id: message.sessionId } })
     if (!session || session.workspaceId !== workspace.id) return
     if (session.queueRunId !== message.runId || !['queued', 'running'].includes(session.status)) return
@@ -331,9 +374,17 @@ async function processCampaignMessage(message: CampaignQueueMessage) {
         attachments = await loadAttachments(session.id)
       } catch (error) {
         if (!(error instanceof PermanentCampaignError)) throw error
-        await failCampaignSetup(session.id, message.runId, error.message)
+        await failCampaignSetup(session.id, message.runId, auditId, error.message)
         return
       }
+
+      await logCampaignAudit({
+        sessionId: session.id,
+        auditId,
+        event: 'credentials_loaded',
+        level: 'info',
+        details: { smtpUser: redactEmail(credentials.smtpUser), attachments: attachments.length },
+      })
 
       const { transporter, host, port } = createCampaignTransporter(session, credentials.smtpUser, credentials.smtpPass)
       let consecutiveFailures = 0
@@ -349,6 +400,21 @@ async function processCampaignMessage(message: CampaignQueueMessage) {
         select: { id: true, email: true, name: true },
       })
 
+      await logCampaignAudit({
+        sessionId: session.id,
+        auditId,
+        event: 'batch_selected',
+        level: 'info',
+        details: {
+          runId: message.runId,
+          batchIndex: message.batchIndex,
+          recipientCount: batch.length,
+          requestedBatchSize,
+          perEmailDelayMs: Number(session.perEmailDelayMs) || 0,
+          batchDelayMs: Number(session.batchDelayMs) || 0,
+        },
+      })
+
       if (batch.length > 0) {
         await logCampaign(session.id, 'info', `Processing a durable batch of up to ${batch.length} recipient(s).`)
       }
@@ -357,11 +423,35 @@ async function processCampaignMessage(message: CampaignQueueMessage) {
         if (message.batchIndex === 0) {
           try {
             await transporter.verify()
+            await logCampaignAudit({
+              sessionId: session.id,
+              auditId,
+              event: 'smtp_verify_success',
+              level: 'info',
+              details: { host, port },
+            })
           } catch (error) {
-            if (isTransientSmtpError(error)) throw error
+            if (isTransientSmtpError(error)) {
+              await logCampaignAudit({
+                sessionId: session.id,
+                auditId,
+                event: 'smtp_verify_transient',
+                level: 'warn',
+                details: { host, port, smtp: smtpAuditError(error, credentials.smtpPass) },
+              })
+              throw error
+            }
+            await logCampaignAudit({
+              sessionId: session.id,
+              auditId,
+              event: 'smtp_verify_failed',
+              level: 'error',
+              details: { host, port, smtp: smtpAuditError(error, credentials.smtpPass) },
+            })
             await failCampaignSetup(
               session.id,
               message.runId,
+              auditId,
               'SMTP verification failed: ' + smtpVerificationError(error, host, port),
             )
             return
@@ -389,7 +479,7 @@ async function processCampaignMessage(message: CampaignQueueMessage) {
             break
           }
 
-          const outcome = await deliverRecipient(session, batch[index], credentials.smtpPass, transporter, attachments)
+          const outcome = await deliverRecipient(session, batch[index], credentials.smtpPass, transporter, attachments, auditId)
           if (outcome.status !== 'skipped') processedCount += 1
           if (outcome.status === 'sent') consecutiveFailures = 0
           if (outcome.status === 'failed') {
@@ -404,6 +494,27 @@ async function processCampaignMessage(message: CampaignQueueMessage) {
                 ? `Campaign auto-paused after SMTP authentication failed. ${detail ? 'Reason: ' + detail + '. ' : ''}Fix or update the sender credentials, then resume.`
                 : `Campaign auto-paused after ${MAX_CONSECUTIVE_FAILURES} consecutive delivery failures. ${detail ? 'Last error: ' + detail + '. ' : ''}Review the SMTP provider limits/throttling before resuming.`
               await logCampaign(session.id, 'warn', reason)
+              const [sentCount, failedCount, pendingCount] = await Promise.all([
+                db.emailRecipient.count({ where: { sessionId: session.id, status: 'sent' } }),
+                db.emailRecipient.count({ where: { sessionId: session.id, status: 'failed' } }),
+                db.emailRecipient.count({ where: { sessionId: session.id, status: 'pending' } }),
+              ])
+              await logCampaignAudit({
+                sessionId: session.id,
+                auditId,
+                event: 'auto_paused',
+                level: 'warn',
+                details: {
+                  reason,
+                  authFailure: outcome.authFailure,
+                  consecutiveFailures,
+                  runId: message.runId,
+                  batchIndex: message.batchIndex,
+                  recipient: redactEmail(batch[index].email),
+                  lastError: outcome.errorMessage,
+                  counts: { sentCount, failedCount, pendingCount },
+                },
+              })
               autoPaused = true
               break
             }
@@ -431,6 +542,13 @@ async function processCampaignMessage(message: CampaignQueueMessage) {
         })
         if (finished.count === 1) {
           await logCampaign(session.id, 'success', `Campaign finished. Sent: ${latest.sentCount} | Failed: ${latest.failedCount}.`)
+          await logCampaignAudit({
+            sessionId: session.id,
+            auditId,
+            event: 'campaign_finished',
+            level: 'success',
+            details: { runId: message.runId, finalStatus, sentCount: latest.sentCount, failedCount: latest.failedCount },
+          })
           if (latest.failedCount === 0) {
             await db.campaignSmtpCredential.deleteMany({ where: { sessionId: session.id } })
           }
@@ -478,6 +596,17 @@ export async function handleCampaignQueueMessage(message: unknown) {
     await processCampaignMessage(message)
   } catch (error) {
     const { message: errorMessage, detail } = describeError(error)
+    await logCampaignAudit({
+      sessionId: message.sessionId,
+      auditId: message.auditId || createCampaignAuditId(),
+      event: 'worker_error',
+      level: 'error',
+      details: {
+        runId: message.runId,
+        batchIndex: message.batchIndex,
+        message: safeAuditError(error),
+      },
+    })
     await logDiagnostic({
       event: 'queue_worker_crashed',
       message: `Queue worker failed for session ${message.sessionId}: ${errorMessage}`,

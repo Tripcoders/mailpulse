@@ -4,6 +4,7 @@ import { resumeSession } from '@/lib/sender-client'
 import { withWorkspace } from '@/lib/workspace-context'
 import { isVercelCampaignQueueEnabled } from '@/lib/campaign-queue'
 import { CampaignStartError, startQueuedCampaign } from '@/lib/campaign-queue-service'
+import { createCampaignAuditId, logCampaignAudit, safeAuditError } from '@/lib/campaign-audit'
 export const runtime = 'nodejs'
 export const maxDuration = 60
 export const POST = withWorkspace(async (req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
@@ -15,15 +16,29 @@ export const POST = withWorkspace(async (req: NextRequest, { params }: { params:
       return NextResponse.json({ error: 'Only a paused campaign can be resumed. Restart it with credentials if it has stopped.' }, { status: 409 })
     }
     const body = await req.json().catch(() => null)
+    const auditId = createCampaignAuditId()
     try {
       return NextResponse.json(
-        await startQueuedCampaign(id, body && typeof body === 'object' ? body : undefined),
+        await startQueuedCampaign(
+          id,
+          body && typeof body === 'object' ? body : undefined,
+          { auditId, action: 'resume' },
+        ),
         { status: 202 },
       )
     } catch (error) {
-      if (error instanceof CampaignStartError) return NextResponse.json({ error: error.message }, { status: error.status })
+      await logCampaignAudit({
+        sessionId: id,
+        auditId,
+        event: 'resume_rejected',
+        level: 'error',
+        details: { status: session.status, message: safeAuditError(error) },
+      })
+      if (error instanceof CampaignStartError) {
+        return NextResponse.json({ error: error.message, auditId }, { status: error.status })
+      }
       console.error('Campaign resume failed:', error instanceof Error ? error.name : 'UnknownError')
-      return NextResponse.json({ error: 'Campaign could not be resumed. Check its progress and try again.' }, { status: 503 })
+      return NextResponse.json({ error: 'Campaign could not be resumed. Check its progress and try again.', auditId }, { status: 503 })
     }
   }
   await resumeSession(id)

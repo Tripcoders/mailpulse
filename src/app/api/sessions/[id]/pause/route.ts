@@ -4,6 +4,7 @@ import { pauseSession } from '@/lib/sender-client'
 import { withWorkspace } from '@/lib/workspace-context'
 import { isVercelCampaignQueueEnabled } from '@/lib/campaign-queue'
 import { logCampaign } from '@/lib/campaign-queue-service'
+import { createCampaignAuditId, findLatestAuditId, logCampaignAudit } from '@/lib/campaign-audit'
 export const runtime = 'nodejs'
 export const POST = withWorkspace(async (req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
   const { id } = await params
@@ -20,7 +21,15 @@ export const POST = withWorkspace(async (req: NextRequest, { params }: { params:
     })
     if (paused.count !== 1) return NextResponse.json({ error: 'Campaign state changed. Refresh and try again.' }, { status: 409 })
     await logCampaign(id, 'warn', 'Campaign paused by user.')
-    return NextResponse.json({ ok: true, status: 'paused' })
+    const auditId = (await findLatestAuditId(id)) || createCampaignAuditId()
+    await logCampaignAudit({
+      sessionId: id,
+      auditId,
+      event: 'manual_pause',
+      level: 'warn',
+      details: { fromStatus: session.status, pausedBy: 'user' },
+    })
+    return NextResponse.json({ ok: true, status: 'paused', auditId })
   }
   await pauseSession(id)
   return NextResponse.json({ ok: true })

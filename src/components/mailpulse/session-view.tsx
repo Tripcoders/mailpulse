@@ -18,6 +18,7 @@ import {
 import { api } from '@/lib/api'
 import { useSessionSocket } from './use-session-socket'
 import { LiveLogs } from './live-logs'
+import { CampaignAudit } from './campaign-audit'
 import { RecipientsTable } from './recipients-table'
 import { sessionStatusMeta, formatTime, formatBytes, duration } from './helpers'
 import type { SessionDetail, ProgressPayload, Attachment, LogEntry } from '@/lib/types'
@@ -41,6 +42,7 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
   const [restartUser, setRestartUser] = useState('')
   const [restartPass, setRestartPass] = useState('')
   const [restarting, setRestarting] = useState(false)
+  const [auditId, setAuditId] = useState<string | null>(null)
 
   const loadSession = useCallback(async () => {
     try {
@@ -172,13 +174,16 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
     setRestarting(true)
     try {
       if (restartAction === 'resend') {
-        await api.resendSession(sessionId, { smtpUser: restartUser.trim(), smtpPass: restartPass.trim() })
+        const result = await api.resendSession(sessionId, { smtpUser: restartUser.trim(), smtpPass: restartPass.trim() })
+        setAuditId(result.auditId || null)
         toast.success('Failed recipients queued for retry.')
       } else if (restartAction === 'resume') {
-        await api.resumeSession(sessionId, { smtpUser: restartUser.trim(), smtpPass: restartPass.trim() })
+        const result = await api.resumeSession(sessionId, { smtpUser: restartUser.trim(), smtpPass: restartPass.trim() })
+        setAuditId(result.auditId || null)
         toast.success('Campaign resumed.')
       } else {
-        await api.startSession(sessionId, restartUser.trim(), restartPass.trim())
+        const result = await api.startSession(sessionId, restartUser.trim(), restartPass.trim())
+        setAuditId(result.auditId || null)
         toast.success('Campaign queued with the updated sender credentials.')
       }
       setRestartOpen(false)
@@ -196,7 +201,8 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
   const resumeCampaign = async () => {
     setActing('Resume')
     try {
-      await api.resumeSession(sessionId)
+      const result = await api.resumeSession(sessionId)
+      setAuditId(result.auditId || null)
       toast.success('Campaign resumed')
       setTimeout(loadSession, 500)
       setRefreshKey((k) => k + 1)
@@ -219,7 +225,8 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
   const resendFailed = async () => {
     setActing('Resend failed')
     try {
-      await api.resendSession(sessionId)
+      const result = await api.resendSession(sessionId)
+      setAuditId(result.auditId || null)
       toast.success('Failed recipients queued for retry.')
       setTimeout(loadSession, 500)
       setRefreshKey((key) => key + 1)
@@ -387,6 +394,16 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
               </div>
             </div>
           )}
+          <CampaignAudit
+            sessionId={sessionId}
+            sessionName={session.name}
+            status={status}
+            activeAuditId={auditId}
+            sentCount={sent}
+            failedCount={failed}
+            pendingCount={pending}
+            totalEmails={total}
+          />
           <LiveLogs logs={liveLogs} connected={connected} live={isActive} onClear={clearLogs} />
         </div>
         <div className="space-y-4">

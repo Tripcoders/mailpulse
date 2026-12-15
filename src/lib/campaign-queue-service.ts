@@ -4,11 +4,16 @@ import { decryptSecret, encryptSecret, hasStableEncryptionKey } from '@/lib/cryp
 import { normalizeSmtpPassword, resolveSmtpSettings } from '@/lib/smtp'
 import { ensureSmtpProfileSchema } from '@/lib/smtp-profile-schema'
 import { createCampaignRunId, enqueueCampaignBatch } from '@/lib/campaign-queue'
+import { createCampaignAuditId, logCampaignAudit, redactEmail, safeAuditError } from '@/lib/campaign-audit'
 import type { ProviderType } from '@/lib/types'
 
 const TEMPORARY_CREDENTIAL_TTL_MS = 7 * 24 * 60 * 60 * 1000
 
-type QueueStartOptions = { resendFailedRecipients?: boolean }
+type QueueStartOptions = {
+  resendFailedRecipients?: boolean
+  auditId?: string
+  action?: 'start' | 'resume' | 'resend'
+}
 
 export class CampaignStartError extends Error {
   status: number
@@ -31,6 +36,7 @@ type ResolvedCredential = {
   smtpPass: string
   persistTemporary: boolean
   profileId?: string
+  source: 'saved_profile' | 'entered' | 'stored_campaign'
 }
 
 export async function logCampaign(
@@ -70,7 +76,7 @@ async function resolveCredential(session: any, input?: CampaignSmtpInput): Promi
     if (!smtpPass) {
       throw new CampaignStartError('The saved SMTP password could not be decrypted. Save the sender again, then retry.', 409)
     }
-    return { smtpUser: profile.smtpUser, smtpPass, persistTemporary: true, profileId: profile.id }
+    return { smtpUser: profile.smtpUser, smtpPass, persistTemporary: true, profileId: profile.id, source: 'saved_profile' }
   }
 
   const suppliedUser = typeof input?.smtpUser === 'string' ? input.smtpUser.trim() : ''
@@ -84,7 +90,7 @@ async function resolveCredential(session: any, input?: CampaignSmtpInput): Promi
     }
     const smtpPass = normalizeSmtpPassword(session.providerType as ProviderType, suppliedPass, session.smtpHost)
     if (!smtpPass) throw new CampaignStartError('Enter the SMTP password or app password.')
-    return { smtpUser: suppliedUser, smtpPass, persistTemporary: true }
+    return { smtpUser: suppliedUser, smtpPass, persistTemporary: true, source: 'entered' }
   }
 
   const saved = await db.campaignSmtpCredential.findUnique({ where: { sessionId: session.id } })
@@ -99,7 +105,7 @@ async function resolveCredential(session: any, input?: CampaignSmtpInput): Promi
   if (!smtpPass) {
     throw new CampaignStartError('The campaign SMTP credentials could not be decrypted. Enter the sender credentials again to retry.', 409)
   }
-  return { smtpUser: saved.smtpUser, smtpPass, persistTemporary: false }
+  return { smtpUser: saved.smtpUser, smtpPass, persistTemporary: false, source: 'stored_campaign' }
 }
 
 async function persistTemporaryCredential(sessionId: string, credentials: ResolvedCredential) {
@@ -128,15 +134,18 @@ export async function startQueuedCampaign(
   input?: CampaignSmtpInput,
   options: QueueStartOptions = {},
 ) {
-  const context = currentWorkspaceContext()
-  const retryFailed = options.resendFailedRecipients === true
-  const session = await db.emailSession.findUnique({ where: { id: sessionId } })
-  if (!session) throw new CampaignStartError('Campaign not found.', 404)
-  if (session.deletedAt) throw new CampaignStartError('Restore this campaign before starting it.', 409)
-  if (session.status === 'queued' || session.status === 'running') {
-    if (retryFailed) throw new CampaignStartError('This campaign is already active.', 409)
-    return { ok: true, sessionId, status: session.status, alreadyRunning: true }
-  }
+  const auditId = options.auditId || createCampaignAuditId()
+  const action = options.action || 'start'
+  try {
+    const context = currentWorkspaceContext()
+    const retryFailed = options.resendFailedRecipients === true
+    const session = await db.emailSession.findUnique({ where: { id: sessionId } })
+    if (!session) throw new CampaignStartError('Campaign not found.', 404)
+    if (session.deletedAt) throw new CampaignStartError('Restore this campaign before starting it.', 409)
+    if (session.status === 'queued' || session.status === 'running') {
+      if (retryFailed) throw new CampaignStartError('This campaign is already active.', 409)
+      return { ok: true, sessionId, status: session.status, alreadyRunning: true, auditId }
+    }
 
   const [pendingCount, failedCount] = await Promise.all([
     db.emailRecipient.count({ where: { sessionId, status: 'pending' } }),
@@ -148,6 +157,27 @@ export async function startQueuedCampaign(
   if (pendingCount + failedCount === 0) {
     throw new CampaignStartError('There are no pending recipients.', 409)
   }
+
+  await logCampaignAudit({
+    sessionId,
+    auditId,
+    event: `${action}_requested`,
+    level: 'info',
+    details: {
+      fromStatus: session.status,
+      pendingCount,
+      failedCount,
+      totalEmails: session.totalEmails,
+      providerType: session.providerType,
+      smtpHost: session.smtpHost,
+      smtpPort: session.smtpPort,
+      smtpSecure: session.smtpSecure,
+      batchSize: session.batchSize,
+      batchDelayMs: session.batchDelayMs,
+      perEmailDelayMs: session.perEmailDelayMs,
+      credentialInput: input?.profileId ? 'saved_profile' : input?.smtpUser || input?.smtpPass ? 'entered' : 'stored_campaign',
+    },
+  })
 
   const missingAttachment = await db.attachment.findFirst({
     where: { sessionId, content: null },
@@ -165,6 +195,18 @@ export async function startQueuedCampaign(
   }
 
   const credentials = await resolveCredential(session, input)
+  await logCampaignAudit({
+    sessionId,
+    auditId,
+    event: 'credentials_resolved',
+    level: 'info',
+    details: {
+      source: credentials.source,
+      smtpUser: redactEmail(credentials.smtpUser),
+      profileId: credentials.profileId || null,
+      persistTemporary: credentials.persistTemporary,
+    },
+  })
   try {
     resolveSmtpSettings(
       session.providerType as ProviderType,
@@ -252,6 +294,14 @@ export async function startQueuedCampaign(
       sessionId,
       runId,
       batchIndex: 0,
+      auditId,
+    })
+    await logCampaignAudit({
+      sessionId,
+      auditId,
+      event: 'queue_handoff_succeeded',
+      level: 'info',
+      details: { runId, batchIndex: 0, recipientCount: queuedCount },
     })
   } catch (error) {
     await db.emailSession.updateMany({
@@ -263,6 +313,13 @@ export async function startQueuedCampaign(
       'error',
       'The queue handoff could not be confirmed. Check campaign progress before retrying because delivery may be uncertain.',
     )
+    await logCampaignAudit({
+      sessionId,
+      auditId,
+      event: 'queue_handoff_failed',
+      level: 'error',
+      details: { runId, message: safeAuditError(error) },
+    })
     console.error('Campaign queue handoff failed:', error instanceof Error ? error.name : 'UnknownError')
     throw new CampaignStartError(
       'The campaign was saved, but the background queue did not confirm startup. Check campaign progress before retrying.',
@@ -270,5 +327,15 @@ export async function startQueuedCampaign(
     )
   }
 
-  return { ok: true, sessionId, status: 'queued', alreadyRunning: false, recipientCount: queuedCount }
+  return { ok: true, sessionId, status: 'queued', alreadyRunning: false, recipientCount: queuedCount, auditId }
+  } catch (error) {
+    await logCampaignAudit({
+      sessionId,
+      auditId,
+      event: `${action}_rejected`,
+      level: 'error',
+      details: { message: safeAuditError(error) },
+    })
+    throw error
+  }
 }

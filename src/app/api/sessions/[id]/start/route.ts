@@ -7,6 +7,7 @@ import type { ProviderType } from '@/lib/types'
 import { withWorkspace } from '@/lib/workspace-context'
 import { isVercelCampaignQueueEnabled } from '@/lib/campaign-queue'
 import { CampaignStartError, startQueuedCampaign } from '@/lib/campaign-queue-service'
+import { createCampaignAuditId, logCampaignAudit, safeAuditError } from '@/lib/campaign-audit'
 import { ensureSmtpProfileSchema } from '@/lib/smtp-profile-schema'
 
 export const runtime = 'nodejs'
@@ -21,15 +22,27 @@ export const POST = withWorkspace(async (req: NextRequest, { params }: { params:
   await ensureSmtpProfileSchema()
 
   if (isVercelCampaignQueueEnabled()) {
+    const auditId = createCampaignAuditId()
     try {
-      const result = await startQueuedCampaign(id, body && typeof body === 'object' ? body : undefined)
+      const result = await startQueuedCampaign(
+        id,
+        body && typeof body === 'object' ? body : undefined,
+        { auditId, action: 'start' },
+      )
       return NextResponse.json(result, { status: 202, headers: { 'Cache-Control': 'no-store' } })
     } catch (error) {
+      await logCampaignAudit({
+        sessionId: id,
+        auditId,
+        event: 'start_rejected',
+        level: 'error',
+        details: { message: safeAuditError(error) },
+      })
       if (error instanceof CampaignStartError) {
-        return NextResponse.json({ error: error.message }, { status: error.status })
+        return NextResponse.json({ error: error.message, auditId }, { status: error.status })
       }
       console.error('Campaign queue start failed:', error instanceof Error ? error.name : 'UnknownError')
-      return NextResponse.json({ error: 'The campaign could not be queued. Check the campaign progress and try again.' }, { status: 503 })
+      return NextResponse.json({ error: 'The campaign could not be queued. Check the campaign progress and try again.', auditId }, { status: 503 })
     }
   }
 

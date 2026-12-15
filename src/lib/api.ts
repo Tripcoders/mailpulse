@@ -155,18 +155,18 @@ export const api = {
   permanentDeleteSession: (id: string) => http<{ ok: boolean }>(`/api/sessions/${id}?permanent=1`, { method: 'DELETE' }),
   restoreSession: (id: string) => http<{ ok: boolean }>(`/api/sessions/${id}/restore`, { method: 'POST' }),
   startSession: (id: string, smtpUser: string, smtpPass: string) =>
-    http<{ ok: boolean }>(`/api/sessions/${id}/start`, { method: 'POST', body: JSON.stringify({ smtpUser, smtpPass }), timeoutMs: 65000 }),
+    http<{ ok: boolean; auditId?: string }>(`/api/sessions/${id}/start`, { method: 'POST', body: JSON.stringify({ smtpUser, smtpPass }), timeoutMs: 65000 }),
   startSessionWithProfile: (id: string, profileId: string) =>
-    http<{ ok: boolean }>(`/api/sessions/${id}/start`, { method: 'POST', body: JSON.stringify({ profileId }), timeoutMs: 65000 }),
-  pauseSession: (id: string) => http<{ ok: boolean }>(`/api/sessions/${id}/pause`, { method: 'POST' }),
+    http<{ ok: boolean; auditId?: string }>(`/api/sessions/${id}/start`, { method: 'POST', body: JSON.stringify({ profileId }), timeoutMs: 65000 }),
+  pauseSession: (id: string) => http<{ ok: boolean; auditId?: string }>(`/api/sessions/${id}/pause`, { method: 'POST' }),
   resumeSession: (id: string, credentials?: { smtpUser?: string; smtpPass?: string; profileId?: string }) =>
-    http<{ ok: boolean; status?: string; recipientCount?: number; alreadyRunning?: boolean }>(
+    http<{ ok: boolean; status?: string; recipientCount?: number; alreadyRunning?: boolean; auditId?: string }>(
       `/api/sessions/${id}/resume`,
       { method: 'POST', timeoutMs: 65000, ...(credentials ? { body: JSON.stringify(credentials) } : {}) },
     ),
   cancelSession: (id: string) => http<{ ok: boolean }>(`/api/sessions/${id}/cancel`, { method: 'POST' }),
   resendSession: (id: string, credentials?: { smtpUser: string; smtpPass: string }) =>
-    http<{ ok: boolean; status?: string; recipientCount?: number; alreadyRunning?: boolean }>(
+    http<{ ok: boolean; status?: string; recipientCount?: number; alreadyRunning?: boolean; auditId?: string }>(
       `/api/sessions/${id}/resend`,
       { method: 'POST', timeoutMs: 65000, ...(credentials ? { body: JSON.stringify(credentials) } : {}) },
     ),
@@ -194,6 +194,10 @@ export const api = {
     return http<{ recipients: any[]; total: number; page: number; pageSize: number }>(`/api/sessions/${id}/recipients?${q}`)
   },
   getLogs: (id: string, limit = 500) => http<{ logs: any[] }>(`/api/sessions/${id}/logs?limit=${limit}`),
+  getAudit: (id: string, limit = 1000, auditId?: string) =>
+    http<{ audits: any[]; latestAuditId: string | null }>(
+      `/api/sessions/${id}/audit?limit=${limit}${auditId ? `&auditId=${encodeURIComponent(auditId)}` : ''}`,
+    ),
   uploadAttachment: (file: File) => {
     const fd = new FormData()
     fd.append('file', file)
