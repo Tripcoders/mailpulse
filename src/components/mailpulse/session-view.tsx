@@ -156,7 +156,8 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
   const isRunning = status === 'running'
   const isPaused = status === 'paused'
   const pauseReason = isPaused
-    ? [...liveLogs].reverse().find((l) => l.level === 'warn' || l.level === 'error')?.message
+    ? ([...liveLogs].reverse().find((l) => l.level === 'error')?.message
+      || [...liveLogs].reverse().find((l) => l.level === 'warn')?.message)
     : undefined
   const isActive = isRunning || isPaused || status === 'queued'
   const hasFailed = failed > 0

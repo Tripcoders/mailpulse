@@ -182,7 +182,7 @@ async function deliverRecipient(
     where: { id: recipient.id, sessionId: session.id, status: 'pending' },
     data: { status: 'sending', claimToken, attemptCount: { increment: 1 }, error: null },
   })
-  if (claimed.count !== 1) return { status: 'skipped' as const, authFailure: false }
+  if (claimed.count !== 1) return { status: 'skipped' as const, authFailure: false, errorMessage: '' }
 
   await logCampaign(
     session.id,
@@ -201,7 +201,7 @@ async function deliverRecipient(
         where: { id: recipient.id, sessionId: session.id, status: 'sending', claimToken },
         data: { attemptCount: { increment: 1 } },
       })
-      if (retryClaim.count !== 1) return { status: 'skipped' as const, authFailure: false }
+      if (retryClaim.count !== 1) return { status: 'skipped' as const, authFailure: false, errorMessage: '' }
     }
 
     try {
@@ -241,12 +241,12 @@ async function deliverRecipient(
     })
     if (!recorded) {
       await logCampaign(session.id, 'warn', `SMTP accepted ${recipient.email}, but its delivery record could not be claimed. Check the mailbox before resending.`, recipient.email)
-      return { status: 'unknown' as const, authFailure: false }
+      return { status: 'unknown' as const, authFailure: false, errorMessage: '' }
     }
 
     const messageId = info.messageId ? String(info.messageId).slice(0, 24) : 'n/a'
     await logCampaign(session.id, 'success', `Delivered to ${recipient.email} (ID: ${messageId}).`, recipient.email)
-    return { status: 'sent' as const, authFailure: false }
+    return { status: 'sent' as const, authFailure: false, errorMessage: '' }
   }
 
   const errorMessage = deliveryOutcomeUnknown ? UNKNOWN_DELIVERY : sanitizedSmtpError(lastError, smtpPass)
@@ -272,7 +272,7 @@ async function deliverRecipient(
       recipient.email,
     )
   }
-  return { status: recordedFailure ? 'failed' as const : 'skipped' as const, authFailure: isAuthFailure(lastError) }
+  return { status: recordedFailure ? 'failed' as const : 'skipped' as const, authFailure: isAuthFailure(lastError), errorMessage }
 }
 
 async function processCampaignMessage(message: CampaignQueueMessage) {
@@ -399,13 +399,11 @@ async function processCampaignMessage(message: CampaignQueueMessage) {
                 where: { id: session.id, queueRunId: message.runId, status: 'running' },
                 data: { status: 'paused' },
               })
-              await logCampaign(
-                session.id,
-                'warn',
-                outcome.authFailure
-                  ? 'Campaign auto-paused after SMTP authentication failed. Fix or update the sender credentials, then resume.'
-                  : `Campaign auto-paused after ${MAX_CONSECUTIVE_FAILURES} consecutive delivery failures. Review the SMTP provider limits before resuming.`,
-              )
+              const detail = (outcome.errorMessage || '').trim()
+              const reason = outcome.authFailure
+                ? `Campaign auto-paused after SMTP authentication failed. ${detail ? 'Reason: ' + detail + '. ' : ''}Fix or update the sender credentials, then resume.`
+                : `Campaign auto-paused after ${MAX_CONSECUTIVE_FAILURES} consecutive delivery failures. ${detail ? 'Last error: ' + detail + '. ' : ''}Review the SMTP provider limits/throttling before resuming.`
+              await logCampaign(session.id, 'warn', reason)
               autoPaused = true
               break
             }
