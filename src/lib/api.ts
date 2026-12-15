@@ -164,6 +164,11 @@ export const api = {
       `/api/sessions/${id}/resume`,
       { method: 'POST', timeoutMs: 65000, ...(credentials ? { body: JSON.stringify(credentials) } : {}) },
     ),
+  scheduleResume: (id: string, delayMs?: number) =>
+    http<{ ok: boolean; resumeAt: string; auditId?: string }>(
+      `/api/sessions/${id}/schedule-resume`,
+      { method: 'POST', timeoutMs: 65000, body: JSON.stringify({ delayMs: delayMs ?? 24 * 60 * 60 * 1000 }) },
+    ),
   cancelSession: (id: string) => http<{ ok: boolean }>(`/api/sessions/${id}/cancel`, { method: 'POST' }),
   resendSession: (id: string, credentials?: { smtpUser: string; smtpPass: string }) =>
     http<{ ok: boolean; status?: string; recipientCount?: number; alreadyRunning?: boolean; auditId?: string }>(

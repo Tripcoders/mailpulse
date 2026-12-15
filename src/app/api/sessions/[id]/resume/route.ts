@@ -2,9 +2,11 @@ import { NextRequest, NextResponse } from 'next/server'
 import { db } from '@/lib/db'
 import { resumeSession } from '@/lib/sender-client'
 import { withWorkspace } from '@/lib/workspace-context'
+import { currentWorkspaceContext } from '@/lib/workspace-store'
 import { isVercelCampaignQueueEnabled } from '@/lib/campaign-queue'
 import { CampaignStartError, startQueuedCampaign } from '@/lib/campaign-queue-service'
 import { createCampaignAuditId, logCampaignAudit, safeAuditError } from '@/lib/campaign-audit'
+import { applyAuthenticatedSenderToCampaign, SenderSwitchError } from '@/lib/campaign-sender-switch'
 export const runtime = 'nodejs'
 export const maxDuration = 60
 export const POST = withWorkspace(async (req: NextRequest, { params }: { params: Promise<{ id: string }> }) => {
@@ -18,6 +20,17 @@ export const POST = withWorkspace(async (req: NextRequest, { params }: { params:
     const body = await req.json().catch(() => null)
     const auditId = createCampaignAuditId()
     try {
+      const profileId = body && typeof body === 'object' && typeof (body as any).profileId === 'string'
+        ? (body as any).profileId.trim()
+        : ''
+      if (profileId) {
+        await applyAuthenticatedSenderToCampaign({
+          sessionId: id,
+          profileId,
+          workspaceId: currentWorkspaceContext().workspaceId,
+          auditId,
+        })
+      }
       return NextResponse.json(
         await startQueuedCampaign(
           id,
@@ -34,7 +47,7 @@ export const POST = withWorkspace(async (req: NextRequest, { params }: { params:
         level: 'error',
         details: { status: session.status, message: safeAuditError(error) },
       })
-      if (error instanceof CampaignStartError) {
+      if (error instanceof CampaignStartError || error instanceof SenderSwitchError) {
         return NextResponse.json({ error: error.message, auditId }, { status: error.status })
       }
       console.error('Campaign resume failed:', error instanceof Error ? error.name : 'UnknownError')

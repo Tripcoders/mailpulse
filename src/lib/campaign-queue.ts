@@ -11,6 +11,7 @@ export type CampaignQueueMessage = {
   runId: string
   batchIndex: number
   auditId?: string
+  action?: 'send' | 'resume'
 }
 
 export function isVercelCampaignQueueEnabled() {

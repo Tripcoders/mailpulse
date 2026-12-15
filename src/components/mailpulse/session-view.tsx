@@ -31,6 +31,20 @@ interface SessionViewProps {
   onOpenSession: (id: string) => void
 }
 
+const QUOTA_PAUSE_RE = /daily user sending limit exceeded|daily sending limit|550\s*5\.4\.5|quota exceeded/i
+
+function isQuotaPause(reason?: string) {
+  return QUOTA_PAUSE_RE.test(reason || '')
+}
+
+function friendlyPauseReason(reason?: string) {
+  if (!reason) return 'Use Resume to continue from where it stopped. If credentials expired, you will be asked to re-enter them without restarting sent emails.'
+  if (isQuotaPause(reason)) {
+    return 'Gmail daily sending limit reached. This sender cannot send more until its quota resets (usually about 24 hours). Waiting/retrying with the same account or changing pacing will not help — use an authenticated different sender, or schedule the resume after the reset. Sent emails are not resent.'
+  }
+  return reason
+}
+
 export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, onOpenSession }: SessionViewProps) {
   const [session, setSession] = useState<SessionDetail | null>(null)
   const [attachments, setAttachments] = useState<Attachment[]>([])
@@ -43,6 +57,12 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
   const [restartPass, setRestartPass] = useState('')
   const [restarting, setRestarting] = useState(false)
   const [auditId, setAuditId] = useState<string | null>(null)
+  const [senderDialogOpen, setSenderDialogOpen] = useState(false)
+  const [verifiedSenders, setVerifiedSenders] = useState<any[]>([])
+  const [selectedSenderId, setSelectedSenderId] = useState('')
+  const [loadingSenders, setLoadingSenders] = useState(false)
+  const [switchingSender, setSwitchingSender] = useState(false)
+  const [scheduling, setScheduling] = useState(false)
 
   const loadSession = useCallback(async () => {
     try {
@@ -161,6 +181,7 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
     ? ([...liveLogs].reverse().find((l) => l.level === 'error')?.message
       || [...liveLogs].reverse().find((l) => l.level === 'warn')?.message)
     : undefined
+  const quotaExceeded = isPaused && isQuotaPause(pauseReason)
   const isActive = isRunning || isPaused || status === 'queued'
   const hasFailed = failed > 0
   // Can restart a non-active session if there are pending recipients (e.g. SMTP verify failed, or cancelled mid-run)
@@ -219,6 +240,57 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
       }
     } finally {
       setActing(null)
+    }
+  }
+
+  const openVerifiedSenders = async () => {
+    setSenderDialogOpen(true)
+    setLoadingSenders(true)
+    try {
+      const data = await api.listProfiles()
+      const authenticated = (data.profiles || []).filter((p: any) => p.isAuthenticated || (p.hasPassword && p.verifiedAt))
+      setVerifiedSenders(authenticated)
+      setSelectedSenderId(authenticated[0]?.id || '')
+    } catch (error: any) {
+      toast.error(error?.message || 'Could not load saved senders')
+    } finally {
+      setLoadingSenders(false)
+    }
+  }
+
+  const resumeWithVerifiedSender = async () => {
+    if (!selectedSenderId) {
+      toast.error('Choose a verified sender first')
+      return
+    }
+    setSwitchingSender(true)
+    try {
+      const result = await api.resumeSession(sessionId, { profileId: selectedSenderId })
+      setAuditId(result.auditId || null)
+      setSenderDialogOpen(false)
+      toast.success('Campaign resumed with the selected verified sender')
+      setTimeout(loadSession, 500)
+      setRefreshKey((key) => key + 1)
+      onSessionUpdated()
+    } catch (error: any) {
+      toast.error(error?.message || 'Could not resume with that sender')
+    } finally {
+      setSwitchingSender(false)
+    }
+  }
+
+  const scheduleQuotaResume = async () => {
+    if (!confirm('Schedule this campaign to resume automatically in 24 hours using its current sender? Gmail quota usually resets within that window. Already-sent emails will not be sent again.')) return
+    setScheduling(true)
+    try {
+      const result = await api.scheduleResume(sessionId, 24 * 60 * 60 * 1000)
+      setAuditId(result.auditId || null)
+      toast.success(`Resume scheduled for ${formatTime(result.resumeAt)}`)
+      setTimeout(loadSession, 500)
+    } catch (error: any) {
+      toast.error(error?.message || 'Could not schedule the resume')
+    } finally {
+      setScheduling(false)
     }
   }
 
@@ -381,13 +453,23 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
               <div className="flex items-start justify-between gap-3 flex-wrap">
                 <div className="min-w-0">
                   <p className="font-medium">Campaign paused{pending > 0 ? ` - ${pending.toLocaleString()} recipient${pending === 1 ? '' : 's'} still pending` : ''}.</p>
-                  <p className="mt-1 text-xs text-amber-800">{pauseReason || 'Use Resume to continue from where it stopped. If credentials expired, you will be asked to re-enter them without restarting sent emails.'}</p>
+                  <p className="mt-1 text-xs text-amber-800">{friendlyPauseReason(pauseReason)}</p>
                 </div>
-                <div className="flex items-center gap-2">
-                  <Button size="sm" variant="outline" className="border-amber-300 bg-white text-amber-900 hover:bg-amber-100" onClick={() => { setRestartAction('resume'); setRestartUser((session?.fromEmail || '').trim()); setRestartOpen(true) }} disabled={!!acting}>
+                <div className="flex items-center gap-2 flex-wrap">
+                  {quotaExceeded && (
+                    <>
+                      <Button size="sm" variant="outline" className="border-amber-300 bg-white text-amber-900 hover:bg-amber-100" onClick={openVerifiedSenders} disabled={!!acting || scheduling}>
+                        <User className="h-4 w-4" /> Use verified sender
+                      </Button>
+                      <Button size="sm" variant="outline" className="border-amber-300 bg-white text-amber-900 hover:bg-amber-100" onClick={scheduleQuotaResume} disabled={!!acting || scheduling}>
+                        {scheduling ? <Loader2 className="h-4 w-4 animate-spin" /> : <Clock className="h-4 w-4" />} Schedule 24h resume
+                      </Button>
+                    </>
+                  )}
+                  <Button size="sm" variant="outline" className="border-amber-300 bg-white text-amber-900 hover:bg-amber-100" onClick={() => { setRestartAction('resume'); setRestartUser((session?.fromEmail || '').trim()); setRestartOpen(true) }} disabled={!!acting || scheduling}>
                     Use different credentials
                   </Button>
-                  <Button size="sm" className="bg-amber-600 text-white hover:bg-amber-700" onClick={resumeCampaign} disabled={!!acting}>
+                  <Button size="sm" className="bg-amber-600 text-white hover:bg-amber-700" onClick={resumeCampaign} disabled={!!acting || scheduling}>
                   {acting === 'Resume' ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />} Resume campaign
                   </Button>
                 </div>
@@ -491,6 +573,56 @@ export function SessionView({ sessionId, onBack, onDeleted, onSessionUpdated, on
             <Button onClick={doRestart} disabled={restarting} className="bg-brand text-white hover:bg-blue-700">
               {restarting ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
               {restarting ? 'Starting?' : restartAction === 'resend' ? 'Verify & retry' : restartAction === 'resume' ? 'Resume sending' : 'Start sending'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Verified sender chooser */}
+      <Dialog open={senderDialogOpen} onOpenChange={setSenderDialogOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Resume with a verified sender</DialogTitle>
+            <DialogDescription>
+              Only saved senders with a remembered password and a successful SMTP test are shown. Changing the sender does
+              not resend completed emails; only pending recipients continue.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-2 max-h-[320px] overflow-y-auto scroll-thin">
+            {loadingSenders ? (
+              <p className="text-sm text-muted-foreground flex items-center gap-2">
+                <Loader2 className="h-4 w-4 animate-spin" /> Loading verified senders…
+              </p>
+            ) : verifiedSenders.length === 0 ? (
+              <p className="text-sm text-muted-foreground">
+                No verified senders are saved yet. Add and test a different sender in Settings, then return here.
+              </p>
+            ) : (
+              verifiedSenders.map((sender) => (
+                <button
+                  key={sender.id}
+                  type="button"
+                  onClick={() => setSelectedSenderId(sender.id)}
+                  className={`w-full rounded-lg border px-3 py-2 text-left text-sm transition-colors ${
+                    selectedSenderId === sender.id
+                      ? 'border-brand bg-brand/5 text-foreground'
+                      : 'border-border hover:bg-muted text-muted-foreground'
+                  }`}
+                >
+                  <span className="block font-medium">{sender.fromName || sender.smtpUser}</span>
+                  <span className="block text-xs">{sender.fromEmail || sender.smtpUser}</span>
+                  <span className="block text-[10px] text-emerald-600">
+                    Verified {sender.verifiedAt ? formatTime(sender.verifiedAt) : ''}
+                  </span>
+                </button>
+              ))
+            )}
+          </div>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setSenderDialogOpen(false)} disabled={switchingSender}>Cancel</Button>
+            <Button onClick={resumeWithVerifiedSender} disabled={switchingSender || !selectedSenderId} className="bg-brand text-white hover:bg-blue-700">
+              {switchingSender ? <Loader2 className="h-4 w-4 animate-spin" /> : <Play className="h-4 w-4" />}
+              {switchingSender ? 'Resuming…' : 'Resume with sender'}
             </Button>
           </DialogFooter>
         </DialogContent>

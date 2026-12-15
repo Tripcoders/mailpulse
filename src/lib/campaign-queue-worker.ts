@@ -5,7 +5,7 @@ import { decryptSecret, hasStableEncryptionKey } from '@/lib/crypto'
 import { smtpVerificationError } from '@/lib/smtp'
 import { buildCampaignMessage, createCampaignTransporter, type CampaignMailSettings } from '@/lib/campaign-smtp'
 import { enqueueCampaignBatch, type CampaignQueueMessage } from '@/lib/campaign-queue'
-import { logCampaign } from '@/lib/campaign-queue-service'
+import { logCampaign, startQueuedCampaign } from '@/lib/campaign-queue-service'
 import { createCampaignAuditId, logCampaignAudit, redactEmail, safeAuditError } from '@/lib/campaign-audit'
 import { describeError, logDiagnostic } from '@/lib/diagnostic-logger'
 
@@ -580,6 +580,52 @@ async function processCampaignMessage(message: CampaignQueueMessage) {
   })
 }
 
+async function resumeFromQueuedMessage(message: CampaignQueueMessage) {
+  const workspace = await db.workspace.findUnique({
+    where: { id: message.workspaceId },
+    select: { id: true, slug: true, name: true, status: true },
+  })
+  if (!workspace || workspace.status !== 'active') return
+
+  const context: WorkspaceContext = {
+    userId: 'vercel-queue-worker',
+    email: 'queue-worker@system.invalid',
+    workspaceId: workspace.id,
+    workspaceSlug: workspace.slug,
+    workspaceName: workspace.name,
+    role: 'owner',
+  }
+  const auditId = message.auditId || createCampaignAuditId()
+
+  await runWithWorkspace(context, async () => {
+    await logCampaignAudit({
+      sessionId: message.sessionId,
+      auditId,
+      event: 'scheduled_resume_triggered',
+      level: 'info',
+      details: { runId: message.runId },
+    })
+    try {
+      const result = await startQueuedCampaign(message.sessionId, undefined, { auditId, action: 'resume' })
+      await logCampaignAudit({
+        sessionId: message.sessionId,
+        auditId,
+        event: 'scheduled_resume_queued',
+        level: 'info',
+        details: { runId: message.runId, status: result.status, alreadyRunning: result.alreadyRunning },
+      })
+    } catch (error) {
+      await logCampaignAudit({
+        sessionId: message.sessionId,
+        auditId,
+        event: 'scheduled_resume_skipped',
+        level: 'warn',
+        details: { runId: message.runId, message: safeAuditError(error) },
+      })
+    }
+  })
+}
+
 export async function handleCampaignQueueMessage(message: unknown) {
   if (!isQueueMessage(message)) {
     console.error('Discarded malformed campaign queue message.')
@@ -593,6 +639,10 @@ export async function handleCampaignQueueMessage(message: unknown) {
     return
   }
   try {
+    if (message.action === 'resume') {
+      await resumeFromQueuedMessage(message)
+      return
+    }
     await processCampaignMessage(message)
   } catch (error) {
     const { message: errorMessage, detail } = describeError(error)
